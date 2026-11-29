@@ -289,10 +289,15 @@ def graphql(host: str, query: str, **variables: str | int) -> dict:
     return data.get("data") or {}
 
 
+def pinned(base_sha: str, head_sha: str) -> dict[str, str]:
+    """The `pinned` entry of metadata: the commits a review is pinned to."""
+    return {"baseRefOid": base_sha, "headRefOid": head_sha}
+
+
 def metadata(pr: PullRequest) -> dict:
     """Live PR metadata plus the commits this review is pinned to."""
     data = _view(pr.url, None, METADATA_FIELDS)
-    data[PINNED_KEY] = {"baseRefOid": pr.base_sha, "headRefOid": pr.head_sha}
+    data[PINNED_KEY] = pinned(pr.base_sha, pr.head_sha)
     return data
 
 

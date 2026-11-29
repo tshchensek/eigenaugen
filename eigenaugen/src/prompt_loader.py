@@ -11,6 +11,7 @@ from eigenaugen.src.errors import EigenaugenError
 
 SYSTEM_PROMPT_PATH = PROMPTS_DIR / "system.md"
 USER_PROMPT_PATH = PROMPTS_DIR / "user.md"
+LOCAL_PROMPT_PATH = PROMPTS_DIR / "local.md"
 CONTINUE_PROMPT_PATH = PROMPTS_DIR / "continue.md"
 AGENTS_DIR = PROMPTS_DIR / "agents"
 AGENT_GLOB = "*.md"
@@ -71,14 +72,24 @@ def section(heading: str) -> str:
     return "\n".join(lines[start:end]).strip()
 
 
+def _fill(path: Path, fields: dict[str, str]) -> str:
+    """PATH with its placeholders filled; KeyError if one has no value."""
+    return Template(path.read_text()).substitute(fields)
+
+
 def user_prompt(**fields: str) -> str:
-    """Fill user.md; raises KeyError if a placeholder has no value."""
-    return Template(USER_PROMPT_PATH.read_text()).substitute(fields)
+    """Fill user.md, the message that launches a PR review."""
+    return _fill(USER_PROMPT_PATH, fields)
+
+
+def local_prompt(**fields: str) -> str:
+    """Fill local.md, the message that launches a local review."""
+    return _fill(LOCAL_PROMPT_PATH, fields)
 
 
 def continue_prompt(**fields: str) -> str:
     """Fill continue.md, the message that resumes an incomplete review."""
-    return Template(CONTINUE_PROMPT_PATH.read_text()).substitute(fields)
+    return _fill(CONTINUE_PROMPT_PATH, fields)
 
 
 def _split_frontmatter(path: Path) -> tuple[dict[str, str], str]:

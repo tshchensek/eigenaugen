@@ -18,7 +18,7 @@ STATS = RunStats(
 
 
 def test_compose_appends_run_footer():
-    body = report.compose("## Verdict\nok\n\n", PR, "xhigh", STATS, 252)
+    body = report.compose("## Verdict\nok\n\n", PR.head_sha, "xhigh", STATS, 252)
     assert body == (
         "## Verdict\nok\n\n---\n"
         f"Reviewed commit `bbbbbbbbbbbb` with eigenaugen {VERSION}, effort `xhigh`\n"
@@ -30,14 +30,16 @@ def test_compose_appends_run_footer():
 
 
 def test_posted_report_has_no_resume_line():
-    body = report.compose("## Verdict\nok", PR, "xhigh", STATS, 252, resume=False)
+    body = report.compose(
+        "## Verdict\nok", PR.head_sha, "xhigh", STATS, 252, resume=False
+    )
     assert "--resume" not in body
     assert body.endswith("- Subagents: 3 (code-tracer x2, standards-scout x1)\n")
 
 
 def test_footer_without_subagents_or_usage():
     stats = RunStats("", "claude-opus-5-5", 0.4, 1, {}, {})
-    text = report.footer(PR, "high", stats, 30)
+    text = report.footer(PR.head_sha, "high", stats, 30)
     assert "- Run: claude-opus-5-5, $0.40 (API list price), 0.5 min, 1 turn\n" in text
     assert "- Models: claude-opus-5-5\n" in text
     # No session ID, no resume line.
@@ -46,7 +48,7 @@ def test_footer_without_subagents_or_usage():
 
 def test_scope_lines_follow_the_title():
     scope = ["Diff: 1 file, +1 -0; 1 review page in 1 chunk; all read"]
-    text = report.footer(PR, "high", STATS, 30, scope)
+    text = report.footer(PR.head_sha, "high", STATS, 30, scope)
     lines = text.splitlines()
     assert lines[1] == f"- {scope[0]}"
     assert lines[2].startswith("- Run: ")

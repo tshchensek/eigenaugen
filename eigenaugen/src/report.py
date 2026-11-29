@@ -6,8 +6,8 @@ from eigenaugen.src import coverage
 from eigenaugen.src.constants import CLAUDE_BIN, SHORT_SHA_LEN, VERSION
 from eigenaugen.src.context import ReviewContext, Role
 from eigenaugen.src.diffplan import DiffPlan
-from eigenaugen.src.github import PullRequest
 from eigenaugen.src.reviewer import RunStats
+from eigenaugen.src.text import plural
 
 SECONDS_PER_MINUTE = 60
 NO_SUBAGENTS = "none"
@@ -19,20 +19,16 @@ def _usd(amount: float) -> str:
     return f"${amount:.2f}"
 
 
-def _plural(count: int, noun: str) -> str:
-    return f"{count} {noun}" if count == 1 else f"{count} {noun}s"
-
-
 def diff_line(plan: DiffPlan, unread: dict[int, list[int]]) -> str:
     """E.g. `Diff: 12 files, +300 -20; 3 review pages in 1 chunk; all read`."""
-    pages = _plural(plan.review_pages, "review page")
-    chunks = _plural(len(plan.review_chunks), "chunk")
+    pages = plural(plan.review_pages, "review page")
+    chunks = plural(len(plan.review_chunks), "chunk")
     parts = [
-        f"{_plural(len(plan.files), 'file')}, +{plan.additions} -{plan.deletions}",
+        f"{plural(len(plan.files), 'file')}, +{plan.additions} -{plan.deletions}",
         f"{pages} in {chunks}",
     ]
     if plan.skim_files:
-        parts.append(f"{_plural(len(plan.skim_files), 'file')} skimmed")
+        parts.append(f"{plural(len(plan.skim_files), 'file')} skimmed")
     parts.append(f"UNREAD: {coverage.describe(unread)}" if unread else "all read")
     return "Diff: " + "; ".join(parts)
 
@@ -50,7 +46,7 @@ def context_line(context: ReviewContext) -> str | None:
 
 
 def footer(
-    pr: PullRequest,
+    head_sha: str,
     effort: str,
     stats: RunStats,
     elapsed_s: float,
@@ -67,7 +63,8 @@ def footer(
     - Subagents: 2 (code-tracer x1, standards-scout x1)
     - To continue this conversation: claude --resume 0b1c...
 
-    SCOPE holds the Diff and Context lines (see diff_line, context_line).
+    HEAD_SHA is the reviewed commit. SCOPE holds the Diff and Context
+    lines (see diff_line, context_line).
     RESUME False drops the last line, e.g. for a review posted to GitHub,
     where readers cannot reach the local session.
     """
@@ -79,11 +76,11 @@ def footer(
         subagents = f"{spawned} ({kinds})"
     else:
         subagents = NO_SUBAGENTS
-    sha = pr.head_sha[:SHORT_SHA_LEN]
+    sha = head_sha[:SHORT_SHA_LEN]
     minutes = elapsed_s / SECONDS_PER_MINUTE
     run = (
         f"{stats.model}, {_usd(stats.cost_usd)} (API list price), "
-        f"{minutes:.1f} min, {_plural(stats.turns, 'turn')}"
+        f"{minutes:.1f} min, {plural(stats.turns, 'turn')}"
     )
     lines = [
         f"Reviewed commit `{sha}` with eigenaugen {VERSION}, effort `{effort}`",
@@ -99,12 +96,12 @@ def footer(
 
 def compose(
     report: str,
-    pr: PullRequest,
+    head_sha: str,
     effort: str,
     stats: RunStats,
     elapsed_s: float,
     scope: Sequence[str] = (),
     resume: bool = True,
 ) -> str:
-    tail = footer(pr, effort, stats, elapsed_s, scope, resume)
+    tail = footer(head_sha, effort, stats, elapsed_s, scope, resume)
     return f"{report.rstrip()}{SEPARATOR}{tail}\n"

@@ -2,7 +2,8 @@
 
 The CLI writes it as JSON into the workspace's data directory; the MCP
 server reads it. Context PRs are the reviewed PR's stack, related PRs
-named with --related, and their stacks.
+named with --related, and their stacks. A local review covers one local
+change and no context PRs.
 """
 
 import json
@@ -32,6 +33,15 @@ class Role(StrEnum):
 ROLE_PRIORITY = (Role.REVIEWED, Role.STACK, Role.RELATED, Role.RELATED_STACK)
 
 
+class Source(StrEnum):
+    """Where a change comes from."""
+
+    # A pull request; `url` is its URL.
+    GITHUB = "github"
+    # Commits in the user's repository (`eigenaugen review-local`); no URL.
+    LOCAL = "local"
+
+
 @dataclass(frozen=True)
 class ContextPull:
     key: str
@@ -52,6 +62,10 @@ class ContextPull:
     diff_file: str
     # Primary path -> diffplan.SkimReason, for skimmed files.
     skim: dict[str, str] = field(default_factory=dict)
+    source: Source = Source.GITHUB
+    # A local change's base and head as the user named them, e.g. `main`.
+    base_ref: str = ""
+    head_ref: str = ""
 
     @property
     def pr(self) -> PullRequest:
@@ -115,7 +129,13 @@ class ReviewContext:
             return cls(
                 reviewed=data["reviewed"],
                 pulls={
-                    key: ContextPull(**{**pull, "role": Role(pull["role"])})
+                    key: ContextPull(
+                        **{
+                            **pull,
+                            "role": Role(pull["role"]),
+                            "source": Source(pull["source"]),
+                        }
+                    )
                     for key, pull in data["pulls"].items()
                 },
                 stacks=tuple(

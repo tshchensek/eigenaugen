@@ -8,6 +8,8 @@ from eigenaugen.src.context import ReviewContext
 from eigenaugen.src.diffplan import DiffPlan
 from eigenaugen.src.errors import CommandError, EigenaugenError
 from eigenaugen.src.github import PullRequest, PullTarget, Resolved
+from eigenaugen.src.gitrepo import DiffStat
+from eigenaugen.src.local import LocalChange
 from eigenaugen.src.prepare import Prepared
 from eigenaugen.src.reviewer import Review, RunStats
 
@@ -144,20 +146,24 @@ def test_bad_context_refs_exit_with_usage(argv, capsys):
     assert "OWNER/REPO#NUMBER" in capsys.readouterr().err
 
 
-def fake_review(monkeypatch, unread):
+def fake_review(monkeypatch, unread, key=PR.key):
+    """Fakes for the PR lookup, preparation, and the agent run."""
     plan = DiffPlan.build("diff --git a/a b/a\n@@ -0,0 +1 @@\n+x\n", {})
-    context = ReviewContext(PR.key, {}, (), "c")
+    context = ReviewContext(key, {}, (), "c")
+    prepared = Prepared(context, Path("c"), plan, ())
     monkeypatch.setattr(cli.github, "resolve", lambda target: Resolved(PR, 1, 1, 0))
-    monkeypatch.setattr(
-        cli.prepare, "prepare", lambda *a, **kw: Prepared(context, Path("c"), plan, ())
-    )
+    monkeypatch.setattr(cli.prepare, "prepare", lambda *a, **kw: prepared)
+    monkeypatch.setattr(cli.prepare, "prepare_local", lambda *a, **kw: prepared)
     monkeypatch.setattr(cli.report, "context_line", lambda context: None)
     stats = RunStats("s", "m", 0.0, 1, {}, {})
-    monkeypatch.setattr(
-        cli.reviewer,
-        "review",
-        lambda *a, **kw: Review("## Verdict\nok", stats, unread, 2),
-    )
+    runs = []
+
+    def review(*a, **kw):
+        runs.append(kw)
+        return Review("## Verdict\nok", stats, unread, 2)
+
+    monkeypatch.setattr(cli.reviewer, "review", review)
+    return runs
 
 
 def test_unread_diff_fails_and_is_not_posted(monkeypatch, no_preflight, capsys):
@@ -188,3 +194,103 @@ def test_errors_exit_nonzero_without_traceback(monkeypatch, no_preflight, capsys
     monkeypatch.setattr(cli.github, "resolve", boom)
     assert cli.main(["review", "1"]) == ExitCode.ERROR
     assert "gh failed" in capsys.readouterr().err
+
+
+def test_review_local_arguments():
+    args = cli.parse_args(["review-local"])
+    assert (args.command, args.base, args.head) == ("review-local", None, "HEAD")
+    assert (args.model, args.effort) == ("opus", "xhigh")
+    args = cli.parse_args(
+        ["review-local", "--base", "origin/dev", "--head", "t", "--effort", "low"]
+    )
+    assert (args.base, args.head, args.effort) == ("origin/dev", "t", "low")
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["review-local", "main"],
+        ["review-local", "--base"],
+        ["review-local", "--post"],
+        ["review-local", "--stack", "1"],
+        ["review-local", "--effort", "huge"],
+    ],
+)
+def test_review_local_rejects_pr_options(argv, capsys):
+    with pytest.raises(SystemExit) as exc:
+        cli.parse_args(argv)
+    assert exc.value.code == 2
+    assert "usage:" in capsys.readouterr().err
+
+
+def test_review_local_help_lists_every_axis(capsys):
+    with pytest.raises(SystemExit):
+        cli.parse_args(["review-local", "-h"])
+    out = capsys.readouterr().out
+    for axis in prompt_loader.review_axes():
+        assert f"{axis.number}. {axis.label}\n" in out
+    assert "GitHub is not used" in out
+    # The main reviewer keeps choosing cheaper models for subagents.
+    assert "picks each one's model and effort" in out
+
+
+def local_change(files: int, warnings: tuple[str, ...] = ()) -> LocalChange:
+    return LocalChange(
+        git_dir=Path(".git"),
+        base_ref="main",
+        base_sha="a" * 40,
+        head_ref="topic",
+        head_sha="b" * 40,
+        merge_base_sha="c" * 40,
+        behind_by=0,
+        commits=files,
+        stat=DiffStat(files, files, 0),
+        warnings=warnings,
+    )
+
+
+@pytest.fixture
+def local_preflight(monkeypatch):
+    monkeypatch.setattr(cli.proc, "require", lambda *cmds: None)
+    monkeypatch.setattr(cli.reviewer, "check_login", lambda: None)
+    monkeypatch.setattr(cli.github, "resolve", pytest.fail)
+    monkeypatch.setattr(cli.github, "post_review", pytest.fail)
+
+
+def test_empty_local_change_skips_review(monkeypatch, local_preflight, capsys):
+    monkeypatch.setattr(cli.local, "resolve", lambda base, head: local_change(0))
+    monkeypatch.setattr(cli.prepare, "prepare_local", pytest.fail)
+    assert cli.main(["review-local"]) == ExitCode.OK
+    assert "nothing to review" in capsys.readouterr().err
+
+
+def test_review_local_prints_the_report(monkeypatch, local_preflight, capsys):
+    change = local_change(1, ("uncommitted changes to 1 file are not reviewed",))
+    resolved = []
+    monkeypatch.setattr(
+        cli.local, "resolve", lambda base, head: resolved.append((base, head)) or change
+    )
+    runs = fake_review(monkeypatch, {}, key="local")
+    argv = ["review-local", "--base", "dev", "--head", "topic"]
+    assert cli.main(argv) == ExitCode.OK
+    assert resolved == [("dev", "topic")]
+    assert runs[0]["destination"] == "stdout"
+    captured = capsys.readouterr()
+    assert captured.out.startswith(
+        "## Verdict\nok\n\n---\nReviewed commit `bbbbbbbbbbbb`"
+    )
+    assert "- Diff: 1 file, +1 -0; 1 review page in 1 chunk; all read" in captured.out
+    assert "topic at bbbbbbbbbbbb since main (merge base cccccccccccc): 1 commit" in (
+        captured.err
+    )
+    assert "[WARN]  uncommitted changes to 1 file are not reviewed" in captured.err
+    assert "local diff: 1 files" in captured.err
+
+
+def test_unread_local_diff_fails(monkeypatch, local_preflight, capsys):
+    monkeypatch.setattr(cli.local, "resolve", lambda base, head: local_change(1))
+    fake_review(monkeypatch, {1: [1]}, key="local")
+    assert cli.main(["review-local"]) == ExitCode.ERROR
+    captured = capsys.readouterr()
+    assert "UNREAD: chunk 1 page 1" in captured.out
+    assert captured.err.rstrip().endswith("unread after 2 runs: chunk 1 page 1")

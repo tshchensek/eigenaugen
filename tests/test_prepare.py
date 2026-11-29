@@ -1,12 +1,13 @@
 """prepare against local repositories standing in for GitHub; no network."""
 
+import json
 import subprocess
 from pathlib import Path
 
 import pytest
 
-from eigenaugen.src import prepare
-from eigenaugen.src.context import ReviewContext, Role
+from eigenaugen.src import local, prepare
+from eigenaugen.src.context import ReviewContext, Role, Source
 from eigenaugen.src.errors import EigenaugenError
 from eigenaugen.src.github import Comparison, PullRequest, PullTarget, Resolved
 from eigenaugen.src.gitrepo import GitRepo
@@ -162,3 +163,52 @@ def test_related_must_not_be_the_reviewed_pr(world):
     request = prepare.Request(related=[PullTarget("1")], discover=False)
     with pytest.raises(EigenaugenError, match="names the reviewed PR"):
         prepare.gather(pr1, request, lambda line: None)
+
+
+def test_prepare_local_reads_commits_only(tmp_path, monkeypatch):
+    for key, value in IDENTITY.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(tmp_path / "no-gitconfig"))
+    repo = tmp_path / "user"
+    repo.mkdir()
+    git(repo, "init", "--quiet", "--initial-branch=main")
+    files = {"app.py": "x = 1\n", ".gitignore": ".env\n", "yarn.lock": "a\n"}
+    base = commit(repo, files)
+    git(repo, "switch", "--quiet", "-c", "topic")
+    commit(repo, {"app.py": "x = 2\n", "yarn.lock": "b\n"})
+    # Ignored, untracked, and uncommitted: none of it is reviewed.
+    (repo / ".env").write_text("SECRET=1\n")
+    (repo / "notes.txt").write_text("untracked\n")
+    (repo / "app.py").write_text("x = 3\n")
+    monkeypatch.chdir(repo)
+    ws = Workspace(tmp_path / "ws")
+    for directory in (ws.root, ws.session, ws.data, ws.repos):
+        directory.mkdir()
+    progress = []
+    prepared = prepare.prepare_local(local.resolve(None), ws, progress.append)
+    context = ReviewContext.load(prepared.context_file)
+    pull = context.reviewed_pull
+    assert (context.reviewed, pull.source, pull.role) == (
+        "local",
+        Source.LOCAL,
+        Role.REVIEWED,
+    )
+    assert (pull.base_ref, pull.head_ref, pull.url) == ("main", "topic", "")
+    assert pull.skim == {"yarn.lock": "lockfile"}
+    assert "+x = 2" in pull.diff()
+    assert (ws.checkout / "app.py").read_text() == "x = 2\n"
+    assert not (ws.checkout / ".env").exists()
+    assert not (ws.checkout / "notes.txt").exists()
+    assert prepared.plan.summary(context.reviewed).startswith("local diff: 2 files")
+    assert (repo / "app.py").read_text() == "x = 3\n"
+    # The MCP tools read the local clone.
+    _file_pages.cache_clear()
+    tools = GitHubTools(context)
+    page = tools.get_pull_request({})
+    header, body = page.split("\n", 1)
+    assert header == "[local change, page 1 of 1]"
+    data = json.loads(body)
+    assert data["pinned"]["mergeBaseOid"] == base
+    assert (data["role"], data["totalCommits"]) == ("reviewed", 1)
+    assert tools.get_file({"path": "app.py", "side": "base"}).endswith("x = 1\n")
+    assert tools.get_file({"pr": "local", "path": "app.py"}).endswith("x = 2\n")

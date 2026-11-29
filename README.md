@@ -7,6 +7,7 @@
   - [After bootstrap](#after-bootstrap)
 * [Usage](#usage)
   - [Review a pull request](#review-a-pull-request)
+  - [Review a local change](#review-a-local-change)
   - [Review axes](#review-axes)
   - [Large diffs](#large-diffs)
   - [Stacks and related PRs](#stacks-and-related-prs)
@@ -139,6 +140,49 @@ eigenaugen review 122 --no-stack                # skip stack discovery
 * Exit codes: `0` report printed (or nothing to review), `1` error or
   diff not fully read (report printed, never posted), `130` interrupted.
 
+### Review a local change
+Reviews commits on your machine, for example before you push or open a
+PR. Needs `git` and `claude`; GitHub is not used.
+
+```sh
+# inside a clone
+eigenaugen review-local                         # HEAD's commits since the trunk
+eigenaugen review-local --base origin/release   # HEAD's commits since another branch
+eigenaugen review-local --base HEAD~3           # the last 3 commits
+eigenaugen review-local --head topic            # branch topic, without switching to it
+eigenaugen review-local -h                      # help
+```
+
+| Argument / option | Default                | Meaning                                         |
+|-------------------|------------------------|-------------------------------------------------|
+| `--base REV`      | the trunk              | branch or commit the change is compared with    |
+| `--head REV`      | `HEAD`                 | commit to review                                |
+| `--model`         | `opus` (latest stable) | main reviewer's model alias or ID               |
+| `--effort`        | `xhigh`                | main reviewer's effort: `low`, `medium`, `high`, `xhigh`, `max` |
+
+* Diff: from the merge base of `--base` and the head to the head, as a
+  PR of the head into `--base` would show it.
+* Trunk: the branch `origin/HEAD` points at (set by `git clone` and
+  `git remote set-head`), else `main`, else `master`; the local branch,
+  else `origin/NAME`.
+* Only commits are reviewed. Uncommitted changes and untracked or
+  ignored files are not in the review's checkout; a warning counts
+  uncommitted changes to tracked files.
+* A warning when `--base` is a local branch behind its upstream such that
+  the diff takes in commits the upstream already has, for example a
+  branch rebased onto `origin/main` while local `main` lags.
+* The repository is only read: the review's checkout is a
+  `git clone --shared` in the private temp directory, which borrows the
+  repository's objects; `git status` runs with `--no-optional-locks`.
+* Same axes, sandbox, completeness check, report, and footer as
+  `review`; the commit messages stand in for the PR title and body. No
+  stacks, no related PRs, no `--post`.
+* Same model choice as `review` ([How it works](#how-it-works), step 6):
+  `--model` and `--effort` set the main reviewer's; it farms out work to
+  subagents and picks each one's model and effort, the cheapest that
+  does the job.
+* Exit codes: as `review`.
+
 ### Review axes
 Defined, each with its checklist, only in
 [`eigenaugen/src/prompts/system.md`](eigenaugen/src/prompts/system.md#review-axes).
@@ -237,19 +281,24 @@ blob-less clone; only the reviewed PR's head is checked out.
    * transcripts live in `~/.claude/projects/`, one folder per review,
      and are pruned by Claude Code's `cleanupPeriodDays` setting.
 
+`review-local` replaces steps 1-3: `git` pins the base, the merge base,
+and the head in the repository around the current directory, and a
+shared clone of it is the checkout ([Review a local change](#review-a-local-change)).
+The MCP server serves that clone as the review's only PR, key `local`.
+
 Every MCP tool takes an optional `pr` key (`OWNER/REPO#NUMBER`) naming
 one of the review's PRs; default: the reviewed PR.
 
 | MCP tool           | Returns                                                          |
 |--------------------|------------------------------------------------------------------|
-| `get_pull_request` | live metadata: title, body, refs, labels, up to 100 changed files |
+| `get_pull_request` | live metadata: title, body, refs, labels, up to 100 changed files; for a local change: refs and commit messages, paged |
 | `get_diff_index`   | diff sizes, review mode, review chunks, skimmed files; one chunk's files and pages |
 | `get_diff`         | one page of the pinned diff: a chunk or one file                 |
 | `get_file`         | a file at the head, base, or merge-base commit, paged            |
 
 ### Sandbox
-PR content is untrusted and may contain prompt injection. The agent
-session:
+PR content is untrusted and may contain prompt injection; so is a local
+change and its repository. The agent session:
 * has read-only tools only: Read, Grep, Glob, subagents, WebSearch, the
   MCP tools. No shell, edits, or WebFetch.
 * can read only its empty working directory and the checkout
@@ -278,10 +327,11 @@ characters.
 | `scripts/lib/shellrc.sh`       | login shell, startup file, PATH line                 |
 | `scripts/lib/uv.sh`            | bootstrap's uv: the one on PATH, else a pinned one   |
 | `scripts/release.sh`           | version bump check, releases (CI runs both)          |
-| `eigenaugen/src/cli.py`        | `eigenaugen review` arguments, orchestration         |
+| `eigenaugen/src/cli.py`        | `eigenaugen review`, `review-local` arguments, orchestration |
 | `eigenaugen/src/prepare.py`    | gathers the review's PRs, clones, diffs, context     |
 | `eigenaugen/src/stacks.py`     | stack discovery: GitHub stacks, branch chains, `--stack` |
-| `eigenaugen/src/gitrepo.py`    | local clones: fetch, checkout, diff, files, attributes |
+| `eigenaugen/src/local.py`      | local changes: trunk, base, head, merge base, warnings, commit messages |
+| `eigenaugen/src/gitrepo.py`    | local clones: fetch, checkout, diff, files, attributes, history |
 | `eigenaugen/src/diffs.py`      | unified diff parsing                                 |
 | `eigenaugen/src/diffplan.py`   | pages, chunks, skim classes, review mode, diff index |
 | `eigenaugen/src/coverage.py`   | record of served pages; unread pages                 |
@@ -290,7 +340,7 @@ characters.
 | `eigenaugen/src/agent_sdk/`    | SDK-style client for the `claude` CLI                |
 | `eigenaugen/src/mcp_server/`   | stdio MCP server with pinned tools for the review's PRs |
 | `eigenaugen/src/github.py`     | `gh` wrappers: targets, resolve, compare, GraphQL, post |
-| `eigenaugen/src/prompts/`      | system prompt, launch and continuation prompts, subagent definitions |
+| `eigenaugen/src/prompts/`      | system prompt, launch prompts (PR, local change), continuation prompt, subagent definitions |
 | `tests/`                       | pytest suite; no network                             |
 | `.github/workflows/ci.yml`     | CI: lint, test, version check; releases from `main`  |
 

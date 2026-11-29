@@ -8,6 +8,7 @@ from enum import StrEnum
 from eigenaugen.src import (
     coverage,
     github,
+    local,
     log,
     prepare,
     proc,
@@ -31,7 +32,10 @@ from eigenaugen.src.constants import (
 )
 from eigenaugen.src.errors import CommandError, EigenaugenError
 from eigenaugen.src.github import PullTarget
-from eigenaugen.src.workspace import workspace
+from eigenaugen.src.prepare import Prepared
+from eigenaugen.src.reviewer import Review
+from eigenaugen.src.text import plural
+from eigenaugen.src.workspace import Workspace, workspace
 
 PROG = "eigenaugen"
 REVIEW_INTRO = "Review a GitHub pull request along these axes:"
@@ -53,10 +57,29 @@ examples:
 """
 REF_LIST_SEPARATOR = ","
 PR_REF_HELP = "PR: NUMBER (same repository), URL, or OWNER/REPO#NUMBER"
+LOCAL_INTRO = "Review local commits along these axes:"
+LOCAL_SCOPE = (
+    "The diff runs from the merge base of the base and the head to the head, as\n"
+    "a pull request's would. It is computed in a private clone of the repository\n"
+    "around the current directory; GitHub is not used, nothing is posted.\n"
+    "Uncommitted changes are not reviewed.\n"
+    "\n"
+    "--model and --effort set the main reviewer's. As in review, it farms out\n"
+    "work to subagents and picks each one's model and effort, the cheapest that\n"
+    "does the job."
+)
+LOCAL_EXAMPLES = """\
+examples:
+  eigenaugen review-local                        # HEAD's commits since the trunk
+  eigenaugen review-local --base origin/release  # HEAD's commits since another branch
+  eigenaugen review-local --base HEAD~3          # the last 3 commits
+  eigenaugen review-local --head topic           # branch topic's commits since the trunk
+"""
 
 
 class Command(StrEnum):
     REVIEW = "review"
+    REVIEW_LOCAL = "review-local"
 
 
 PROG_DESCRIPTION = "Pull request review with Claude Code."
@@ -66,13 +89,64 @@ COMMAND_HELP_HINT = (
 )
 
 
-def review_description() -> str:
-    """`review -h` text; the axes come from the system prompt."""
+def _axes_description(intro: str, *tail: str) -> str:
+    """Command help: INTRO, the axes from the system prompt, TAIL."""
     axes = [
         f"{HELP_INDENT}{axis.number}. {axis.label}"
         for axis in prompt_loader.review_axes()
     ]
-    return "\n".join([REVIEW_INTRO, *axes, "", REVIEW_CONTEXT, REVIEW_OUTPUTS])
+    return "\n".join([intro, *axes, "", *tail])
+
+
+def review_description() -> str:
+    """`review -h` text."""
+    return _axes_description(REVIEW_INTRO, REVIEW_CONTEXT, REVIEW_OUTPUTS)
+
+
+def local_description() -> str:
+    """`review-local -h` text."""
+    return _axes_description(LOCAL_INTRO, LOCAL_SCOPE, REVIEW_OUTPUTS)
+
+
+def _add_agent_options(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--model",
+        default=DEFAULT_MODEL,
+        help=f"Claude model alias or ID (default: {DEFAULT_MODEL})",
+    )
+    parser.add_argument(
+        "--effort",
+        default=DEFAULT_EFFORT,
+        choices=list(Effort),
+        help=f"reasoning effort (default: {DEFAULT_EFFORT})",
+    )
+
+
+def _add_review_local(commands: argparse._SubParsersAction) -> None:
+    parser = commands.add_parser(
+        Command.REVIEW_LOCAL,
+        help="review local commits, without GitHub",
+        description=local_description(),
+        epilog=LOCAL_EXAMPLES,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument(
+        local.BASE_OPTION,
+        metavar="REV",
+        help=(
+            "branch or commit the change is compared with (default: the trunk, "
+            f"the branch {local.REMOTE_PREFIX}HEAD points at, else "
+            f"{' or '.join(local.TRUNK_NAMES)}; the local branch, else "
+            f"{local.REMOTE_PREFIX}NAME)"
+        ),
+    )
+    parser.add_argument(
+        local.HEAD_OPTION,
+        default=local.HEAD,
+        metavar="REV",
+        help=f"commit to review (default: {local.HEAD})",
+    )
+    _add_agent_options(parser)
 
 
 def parse_args(argv: list[str] | None) -> argparse.Namespace:
@@ -101,17 +175,7 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
         action="store_true",
         help="also post the report as a COMMENT review on the reviewed commit",
     )
-    review.add_argument(
-        "--model",
-        default=DEFAULT_MODEL,
-        help=f"Claude model alias or ID (default: {DEFAULT_MODEL})",
-    )
-    review.add_argument(
-        "--effort",
-        default=DEFAULT_EFFORT,
-        choices=list(Effort),
-        help=f"reasoning effort (default: {DEFAULT_EFFORT})",
-    )
+    _add_agent_options(review)
     review.add_argument(
         "--stack",
         metavar="PR,PR,...",
@@ -135,7 +199,10 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
         action="store_true",
         help="do not discover stacks (TARGET's or related PRs')",
     )
+    _add_review_local(commands)
     args = parser.parse_args(argv)
+    if args.command != Command.REVIEW:
+        return args
     try:
         args.pull = github.parse_target(args.target, args.number)
         args.stack_refs = (
@@ -171,6 +238,44 @@ def require_repo_context(target: PullTarget) -> None:
         ) from None
 
 
+def _run_agent(
+    prepared: Prepared,
+    ws: Workspace,
+    args: argparse.Namespace,
+    destination: Destination,
+) -> Review:
+    plan = prepared.plan
+    log.info(f"{plan.summary(prepared.context.reviewed)}; review mode {plan.mode}")
+    log.info(f"reviewing with {args.model}, effort {args.effort}; takes minutes")
+    return reviewer.review(
+        prepared,
+        ws,
+        model=args.model,
+        effort=args.effort,
+        destination=destination,
+        caller_entrypoint=caller_entrypoint(),
+        on_progress=log.info,
+    )
+
+
+def _report_parts(
+    prepared: Prepared, outcome: Review, head_sha: str, effort: str, started: float
+) -> tuple:
+    """Arguments of report.compose for a finished review."""
+    elapsed_s = time.monotonic() - started
+    scope = [report.diff_line(prepared.plan, outcome.unread)]
+    if context := report.context_line(prepared.context):
+        scope.append(context)
+    return (outcome.report, head_sha, effort, outcome.stats, elapsed_s, scope)
+
+
+def _log_unread(outcome: Review, suffix: str = "") -> None:
+    log.error(
+        f"the review left diff pages unread after {outcome.rounds} runs: "
+        f"{coverage.describe(outcome.unread)}{suffix}"
+    )
+
+
 def review(args: argparse.Namespace) -> ExitCode:
     started = time.monotonic()
     proc.require(GH_BIN, GIT_BIN, CLAUDE_BIN)
@@ -194,32 +299,13 @@ def review(args: argparse.Namespace) -> ExitCode:
     with workspace() as ws:
         log.info("gathering the PRs, clones, and diffs the review reads")
         prepared = prepare.prepare(resolved, ws, request, on_progress=log.info)
-        plan = prepared.plan
-        log.info(f"{plan.summary(pr.key)}; review mode {plan.mode}")
-        log.info(f"reviewing with {args.model}, effort {args.effort}; takes minutes")
-        outcome = reviewer.review(
-            prepared,
-            ws,
-            model=args.model,
-            effort=args.effort,
-            destination=destination,
-            caller_entrypoint=caller_entrypoint(),
-            on_progress=log.info,
-        )
-    elapsed_s = time.monotonic() - started
-    scope = [report.diff_line(plan, outcome.unread)]
-    if context := report.context_line(prepared.context):
-        scope.append(context)
-    parts = (outcome.report, pr, args.effort, outcome.stats, elapsed_s, scope)
+        outcome = _run_agent(prepared, ws, args, destination)
+    parts = _report_parts(prepared, outcome, pr.head_sha, args.effort, started)
     # Print first: if posting fails, the report is not lost.
     print(report.compose(*parts), end="", flush=True)
     if outcome.unread:
         # Never post a review that did not read the whole diff.
-        log.error(
-            f"the review left diff pages unread after {outcome.rounds} runs: "
-            f"{coverage.describe(outcome.unread)}"
-            + ("; not posted" if args.post else "")
-        )
+        _log_unread(outcome, "; not posted" if args.post else "")
         return ExitCode.ERROR
     if args.post:
         # PR readers cannot resume a session on this machine.
@@ -228,7 +314,35 @@ def review(args: argparse.Namespace) -> ExitCode:
     return ExitCode.OK
 
 
-COMMANDS = {Command.REVIEW: review}
+def review_local(args: argparse.Namespace) -> ExitCode:
+    started = time.monotonic()
+    proc.require(GIT_BIN, CLAUDE_BIN)
+    change = local.resolve(args.base, args.head)
+    stat = change.stat
+    log.info(
+        f"{change.head_ref} at {change.head_sha[:SHORT_SHA_LEN]} since "
+        f"{change.base_ref} (merge base {change.merge_base_sha[:SHORT_SHA_LEN]}): "
+        f"{plural(change.commits, 'commit')}, {stat.files} files, "
+        f"+{stat.additions} -{stat.deletions}"
+    )
+    for warning in change.warnings:
+        log.warn(warning)
+    if stat.files == 0:
+        log.warn("no changed files; nothing to review")
+        return ExitCode.OK
+    reviewer.check_login()
+    with workspace() as ws:
+        prepared = prepare.prepare_local(change, ws, on_progress=log.info)
+        outcome = _run_agent(prepared, ws, args, Destination.STDOUT)
+    parts = _report_parts(prepared, outcome, change.head_sha, args.effort, started)
+    print(report.compose(*parts), end="", flush=True)
+    if outcome.unread:
+        _log_unread(outcome)
+        return ExitCode.ERROR
+    return ExitCode.OK
+
+
+COMMANDS = {Command.REVIEW: review, Command.REVIEW_LOCAL: review_local}
 
 
 def main(argv: list[str] | None = None) -> int:

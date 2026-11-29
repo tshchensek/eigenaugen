@@ -9,7 +9,7 @@ from eigenaugen.src import gitrepo
 from eigenaugen.src.diffplan import SKIM_ATTRIBUTES
 from eigenaugen.src.diffs import primary_path, split_sections
 from eigenaugen.src.errors import EigenaugenError
-from eigenaugen.src.gitrepo import GitRepo, validate_repo_path
+from eigenaugen.src.gitrepo import Commit, DiffStat, GitRepo, validate_repo_path
 
 IDENTITY = {
     "GIT_AUTHOR_NAME": "t",
@@ -135,6 +135,46 @@ def test_clone_uses_gh_with_shallow_blobless_flags(monkeypatch, tmp_path):
         str(tmp_path / "c"),
     ]
     assert calls[0][5:] == ["--", *gitrepo.CLONE_FLAGS]
+
+
+def test_history_between_commits(origin):
+    repo, base, head = origin
+    history = GitRepo(repo)
+    assert (history.commit("HEAD"), history.commit("main~1")) == (head, base)
+    assert history.merge_base(base, head) == base
+    assert (history.count(base, head), history.count(head, base)) == (1, 0)
+    assert history.log(base, head, 10) == [Commit(head, "head", "")]
+    assert history.diff_stat(base, head) == DiffStat(files=4, additions=3, deletions=3)
+    (repo / "logo.bin").write_bytes(bytes(range(8)))
+    git(repo, "mv", "app.py", "main.py")
+    renamed = commit_all(repo, "Rename app\n\nBody line 1\nline 2\n")
+    # A rename and a binary file: two files, no lines.
+    assert history.diff_stat(head, renamed) == DiffStat(2, 0, 0)
+    assert history.log(base, renamed, 1) == [
+        Commit(renamed, "Rename app", "Body line 1\nline 2")
+    ]
+    with pytest.raises(EigenaugenError):
+        history.commit("nope")
+
+
+def tree_state(path: Path) -> list[tuple[str, int, int]]:
+    return sorted(
+        (str(p), p.stat().st_size, p.stat().st_mtime_ns)
+        for p in path.rglob("*")
+        if p.is_file()
+    )
+
+
+def test_clone_local_borrows_objects_and_writes_nothing(origin, tmp_path):
+    repo, base, head = origin
+    before = tree_state(repo)
+    clone = GitRepo.clone_local(repo / ".git", tmp_path / "clone")
+    clone.checkout(base)
+    assert (tmp_path / "clone" / "app.py").read_text() == "x = 1\n"
+    assert clone.file(head, "app.py") == "x = 2\n"
+    alternates = tmp_path / "clone" / ".git" / "objects" / "info" / "alternates"
+    assert alternates.read_text().strip() == str(repo / ".git" / "objects")
+    assert tree_state(repo) == before
 
 
 @pytest.mark.parametrize("path", ["src/app.py", "a b/c.txt", ".github/x.yml"])
