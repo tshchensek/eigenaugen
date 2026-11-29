@@ -26,6 +26,11 @@ def shorten(text: str, limit: int) -> str:
     return text[: max(limit - len(ELLIPSIS), 0)] + ELLIPSIS
 
 
+def plural(count: int, noun: str) -> str:
+    """E.g. `1 file`, `2 files`."""
+    return f"{count} {noun}" if count == 1 else f"{count} {noun}s"
+
+
 def line_pieces(line: str, budget: int) -> list[str]:
     """LINE cut into pieces of at most BUDGET characters."""
     return [line[start : start + budget] for start in range(0, len(line), budget)]

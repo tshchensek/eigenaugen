@@ -23,7 +23,7 @@ from eigenaugen.src.constants import (
     PROJECT_ROOT,
     Destination,
 )
-from eigenaugen.src.context import ReviewContext
+from eigenaugen.src.context import ReviewContext, Source
 from eigenaugen.src.coverage import Coverage
 from eigenaugen.src.errors import EigenaugenError
 from eigenaugen.src.prepare import Prepared
@@ -271,19 +271,23 @@ def build_prompt(
     destination: Destination,
     caller_entrypoint: str,
 ) -> str:
+    """The launch message: user.md for a PR, local.md for a local change."""
     pull = prepared.context.reviewed_pull
+    fields = {
+        "pr_key": pull.key,
+        "base_sha": pull.base_sha,
+        "merge_base_sha": pull.merge_base_sha,
+        "head_sha": pull.head_sha,
+        "checkout": str(ws.checkout),
+        "destination": destination,
+        "caller_entrypoint": caller_entrypoint,
+        "diff_summary": prepared.plan.summary(pull.key),
+        "mode": prepared.plan.mode,
+    }
+    if pull.source == Source.LOCAL:
+        return prompt_loader.local_prompt(**fields)
     return prompt_loader.user_prompt(
-        pr_url=pull.url,
-        pr_key=pull.key,
-        base_sha=pull.base_sha,
-        merge_base_sha=pull.merge_base_sha,
-        head_sha=pull.head_sha,
-        checkout=str(ws.checkout),
-        destination=destination,
-        caller_entrypoint=caller_entrypoint,
-        diff_summary=prepared.plan.summary(pull.key),
-        mode=prepared.plan.mode,
-        context_table=context_table(prepared.context),
+        pr_url=pull.url, context_table=context_table(prepared.context), **fields
     )
 
 

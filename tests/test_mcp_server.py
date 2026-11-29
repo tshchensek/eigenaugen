@@ -1,9 +1,10 @@
 import io
 import json
+from dataclasses import replace
 
 import pytest
 
-from eigenaugen.src.context import ContextPull, ReviewContext, Role
+from eigenaugen.src.context import ContextPull, ReviewContext, Role, Source
 from eigenaugen.src.coverage import Coverage
 from eigenaugen.src.errors import EigenaugenError
 from eigenaugen.src.mcp_server import github_tools
@@ -242,3 +243,42 @@ def test_get_pull_request_adds_merge_base_and_role(context, monkeypatch):
 
 def test_tool_names_match_enum(context):
     assert {t.name for t in GitHubTools(context).tools()} == set(ToolName)
+
+
+def local_context(tmp_path) -> ReviewContext:
+    pull = replace(
+        context_pull(tmp_path, "local", Role.REVIEWED),
+        url="",
+        source=Source.LOCAL,
+        base_ref="main",
+        head_ref="topic",
+    )
+    return ReviewContext("local", {"local": pull}, (), str(tmp_path / "cov.json"))
+
+
+def test_get_pull_request_pages_a_local_change(tmp_path, monkeypatch):
+    commits = [{"oid": str(n), "messageBody": "x" * 50} for n in range(4)]
+    monkeypatch.setattr(
+        github_tools.local,
+        "metadata",
+        lambda pull: {"commits": commits, "pinned": {"headRefOid": pull.head_sha}},
+    )
+    monkeypatch.setattr(github_tools, "PAGE_CHARS", 120)
+    monkeypatch.setattr(github_tools.github, "metadata", pytest.fail)
+    tools = GitHubTools(local_context(tmp_path))
+    first = tools.get_pull_request({})
+    assert first.startswith("[local change, page 1 of ")
+    last = int(first.split(" of ", 1)[1].split("]", 1)[0].split(";")[0])
+    pages = [first] + [tools.get_pull_request({"page": n}) for n in range(2, last + 1)]
+    data = json.loads("".join(page.split("\n", 1)[1] for page in pages))
+    assert data["pinned"] == {"headRefOid": "b" * 40, "mergeBaseOid": "c" * 40}
+    assert (data["role"], len(data["commits"])) == ("reviewed", 4)
+
+
+def test_only_a_local_change_pages_get_pull_request(context, tmp_path):
+    def schema(tools: GitHubTools) -> dict:
+        tool = next(t for t in tools.tools() if t.name == ToolName.GET_PULL_REQUEST)
+        return tool.input_schema["properties"]
+
+    assert list(schema(GitHubTools(context))) == ["pr"]
+    assert list(schema(GitHubTools(local_context(tmp_path)))) == ["pr", "page"]

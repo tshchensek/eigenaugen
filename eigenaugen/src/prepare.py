@@ -1,6 +1,8 @@
 """Everything a review reads, gathered before the agent starts: the
 reviewed PR's stack, related PRs and their stacks, merge bases, clones,
-diffs, and the review context file the MCP server serves them from."""
+diffs, and the review context file the MCP server serves them from. A
+local review reads one local change from a clone of the user's
+repository."""
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
@@ -11,6 +13,7 @@ from eigenaugen.src.context import (
     ContextPull,
     ReviewContext,
     Role,
+    Source,
     StackEntry,
     StackInfo,
 )
@@ -19,6 +22,7 @@ from eigenaugen.src.diffs import primary_path, split_sections
 from eigenaugen.src.errors import EigenaugenError
 from eigenaugen.src.github import PullRequest, PullTarget, Resolved
 from eigenaugen.src.gitrepo import GitRepo
+from eigenaugen.src.local import LOCAL_KEY, LOCAL_STATE, LocalChange
 from eigenaugen.src.proc import ENCODING
 from eigenaugen.src.stacks import Stack
 from eigenaugen.src.workspace import Workspace
@@ -148,6 +152,42 @@ def _skim(repo: GitRepo, diff: str, merge_base: str) -> dict[str, str]:
     return {path: str(reason) for path, reason in classify(diff, attributes).items()}
 
 
+def _diffs_dir(ws: Workspace) -> Path:
+    diffs_dir = ws.data / DIFFS_DIRNAME
+    diffs_dir.mkdir()
+    return diffs_dir
+
+
+def _write_diff(
+    repo: GitRepo, merge_base: str, head: str, diff_file: Path
+) -> tuple[str, dict[str, str]]:
+    """Write the diff from MERGE_BASE to HEAD to DIFF_FILE; return it and
+    its skimmed files."""
+    diff = repo.diff(merge_base, head)
+    diff_file.write_text(diff, encoding=ENCODING)
+    return diff, _skim(repo, diff, merge_base)
+
+
+def _save(
+    ws: Workspace,
+    reviewed: str,
+    pulls: dict[str, ContextPull],
+    found: tuple[Stack, ...],
+    diff: str,
+    skim: dict[str, str],
+) -> Prepared:
+    """Write the review context of PULLS, REVIEWED first; plan its DIFF."""
+    context = ReviewContext(
+        reviewed=reviewed,
+        pulls=pulls,
+        stacks=tuple(_stack_info(stack) for stack in found),
+        coverage_file=str(ws.data / COVERAGE_FILENAME),
+    )
+    context_file = ws.data / CONTEXT_FILENAME
+    context.save(context_file)
+    return Prepared(context, context_file, DiffPlan.build(diff, skim), found)
+
+
 def prepare(
     reviewed: Resolved,
     ws: Workspace,
@@ -172,18 +212,17 @@ def prepare(
             )
         )
     repos[reviewed.pr.repo_spec].checkout(reviewed.pr.head_sha)
-    diffs_dir = ws.data / DIFFS_DIRNAME
-    diffs_dir.mkdir()
+    diffs_dir = _diffs_dir(ws)
     context_pulls = {}
     reviewed_diff = reviewed_skim = None
     for number, (key, (pull, role)) in enumerate(pulls_by_key.items()):
         repo = repos[pull.pr.repo_spec]
         comparison = comparisons[key]
         on_progress(f"computing the diff of {key}")
-        diff = repo.diff(comparison.merge_base_sha, pull.pr.head_sha)
         diff_file = diffs_dir / f"{number}{DIFF_SUFFIX}"
-        diff_file.write_text(diff, encoding=ENCODING)
-        skim = _skim(repo, diff, comparison.merge_base_sha)
+        diff, skim = _write_diff(
+            repo, comparison.merge_base_sha, pull.pr.head_sha, diff_file
+        )
         if role == Role.REVIEWED:
             reviewed_diff, reviewed_skim = diff, skim
         context_pulls[key] = ContextPull(
@@ -202,13 +241,45 @@ def prepare(
             diff_file=str(diff_file),
             skim=skim,
         )
-    context = ReviewContext(
-        reviewed=reviewed.pr.key,
-        pulls=context_pulls,
-        stacks=tuple(_stack_info(stack) for stack in found),
-        coverage_file=str(ws.data / COVERAGE_FILENAME),
+    return _save(
+        ws,
+        reviewed.pr.key,
+        context_pulls,
+        found,
+        reviewed_diff or "",
+        reviewed_skim or {},
     )
-    context_file = ws.data / CONTEXT_FILENAME
-    context.save(context_file)
-    plan = DiffPlan.build(reviewed_diff or "", reviewed_skim or {})
-    return Prepared(context, context_file, plan, found)
+
+
+def prepare_local(
+    change: LocalChange, ws: Workspace, on_progress: ProgressCallback
+) -> Prepared:
+    """Clone the user's repository into WS, check out CHANGE's head, and
+    write the review context. The clone is the agent's checkout; files the
+    commits do not hold (ignored, untracked, uncommitted) are not in it."""
+    on_progress("cloning the local repository")
+    repo = GitRepo.clone_local(change.git_dir, ws.checkout)
+    repo.checkout(change.head_sha)
+    on_progress(f"computing the diff of {LOCAL_KEY}")
+    diff_file = _diffs_dir(ws) / f"0{DIFF_SUFFIX}"
+    diff, skim = _write_diff(repo, change.merge_base_sha, change.head_sha, diff_file)
+    pull = ContextPull(
+        key=LOCAL_KEY,
+        url="",
+        base_sha=change.base_sha,
+        head_sha=change.head_sha,
+        merge_base_sha=change.merge_base_sha,
+        behind_by=change.behind_by,
+        role=Role.REVIEWED,
+        state=LOCAL_STATE,
+        changed_files=change.stat.files,
+        additions=change.stat.additions,
+        deletions=change.stat.deletions,
+        repo_dir=str(repo.path),
+        diff_file=str(diff_file),
+        skim=skim,
+        source=Source.LOCAL,
+        base_ref=change.base_ref,
+        head_ref=change.head_ref,
+    )
+    return _save(ws, LOCAL_KEY, {LOCAL_KEY: pull}, (), diff, skim)

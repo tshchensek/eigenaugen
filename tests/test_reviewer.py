@@ -1,3 +1,5 @@
+from dataclasses import replace
+
 import pytest
 
 from eigenaugen.src import diffplan, prompt_loader, reviewer
@@ -12,6 +14,7 @@ from eigenaugen.src.context import (
     ContextPull,
     ReviewContext,
     Role,
+    Source,
     StackEntry,
     StackInfo,
 )
@@ -143,6 +146,51 @@ def test_build_prompt_fills_every_field(ws, prepared):
         reviewer.NO_CONTEXT,
     ):
         assert value in text
+
+
+def make_local_prepared(ws: Workspace, diff: str) -> Prepared:
+    pull = replace(
+        make_prepared(ws, diff).context.reviewed_pull,
+        key="local",
+        url="",
+        source=Source.LOCAL,
+        base_ref="main",
+        head_ref="topic",
+    )
+    context = ReviewContext("local", {"local": pull}, (), "cov.json")
+    return Prepared(context, ws.data / "context.json", DiffPlan.build(diff, {}), ())
+
+
+def test_build_prompt_for_a_local_change(ws):
+    prepared = make_local_prepared(ws, section("a.py", 2))
+    pull = prepared.context.reviewed_pull
+    text = reviewer.build_prompt(prepared, ws, Destination.STDOUT, "cli")
+    assert "$" not in text
+    assert text.startswith("Review the local change `local`:")
+    for value in (pull.base_sha, pull.merge_base_sha, pull.head_sha, "`stdout`"):
+        assert value in text
+    assert "local diff: 1 files" in text and str(ws.checkout) in text
+    # Ref names are repository text; the launch message holds none.
+    assert "topic" not in text
+
+
+def test_local_review_farms_out_work_like_a_pr_review(ws, prepared):
+    """--model and --effort set the main reviewer only: a local review gets
+    the same subagents, tools, and environment as a PR review, so the
+    reviewer still picks each subagent's model and effort."""
+    pr_options = reviewer.build_options(prepared.context_file, ws, "opus", "xhigh")
+    local_prepared = make_local_prepared(ws, section("a.py", 2))
+    local_options = reviewer.build_options(
+        local_prepared.context_file, ws, "opus", "xhigh"
+    )
+    assert local_options == pr_options
+    assert "Agent" in local_options.tools
+    assert set(local_options.agents) == set(prompt_loader.agents())
+    assert all(agent.model is None for agent in local_options.agents.values())
+    assert local_options.env["CLAUDE_CODE_SUBAGENT_MODEL"] is None
+    text = reviewer.build_prompt(local_prepared, ws, Destination.STDOUT, "cli")
+    for model in ("haiku", "sonnet", "opus"):
+        assert model not in text
 
 
 def test_context_table_lists_stack_positions(ws):

@@ -8,6 +8,15 @@ Each version has one section, headed `## X.Y.Z - YYYY-MM-DD`, with
 Changed, Deprecated, Removed, Fixed, Security). Its body becomes the
 notes of GitHub Release `vX.Y.Z`.
 
+## 0.2.0 - 2026-11-28
+### Added
+- `eigenaugen review-local [--base REV] [--head REV]`: reviews local
+  commits, from their merge base with `--base` (default: the trunk,
+  found by eigenaugen) to the head, without GitHub. Same axes, sandbox,
+  completeness check, report, and subagent model choice as `review`;
+  commit messages stand in for the PR title and body. Warns about
+  uncommitted changes and about a `--base` behind its upstream.
+
 ## 0.1.0 - 2026-11-15
 First versioned release.
 
