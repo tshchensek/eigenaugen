@@ -8,6 +8,24 @@ Each version has one section, headed `## X.Y.Z - YYYY-MM-DD`, with
 Changed, Deprecated, Removed, Fixed, Security). Its body becomes the
 notes of GitHub Release `vX.Y.Z`.
 
+## 0.3.0 - 2026-11-29
+### Added
+- `eigenaugen review https://github.com/OWNER/REPO/stack/NUMBER`: reviews
+  every open PR of a GitHub stack, named by its URL.
+- Whole-stack reviews: one review and report per PR, bottom first, each
+  with the other PRs as context; `--post` posts each report to its own
+  PR. A failed or incomplete review fails the run; the reviews after it
+  still run.
+- `--target-only`: reviews TARGET alone, its stack and related PRs as
+  cross-checked context (the behavior before this version).
+
+### Changed
+- A GitHub stack found by discovery, and PRs named with `--related`, now
+  start a whole-stack review: each PR of TARGET's stack and each related
+  PR is reviewed, each once. Related PRs' own stacks stay context. A
+  branch chain or `--stack` without `--related` still reviews TARGET
+  alone.
+
 ## 0.2.0 - 2026-11-28
 ### Added
 - `eigenaugen review-local [--base REV] [--head REV]`: reviews local
