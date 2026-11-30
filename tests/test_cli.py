@@ -4,14 +4,15 @@ import pytest
 
 from eigenaugen.src import cli, prompt_loader
 from eigenaugen.src.constants import VERSION_FILE, ExitCode
-from eigenaugen.src.context import ReviewContext
+from eigenaugen.src.context import ContextPull, ReviewContext, Role
 from eigenaugen.src.diffplan import DiffPlan
 from eigenaugen.src.errors import CommandError, EigenaugenError
-from eigenaugen.src.github import PullRequest, PullTarget, Resolved
+from eigenaugen.src.github import PullRequest, PullTarget, Resolved, StackTarget
 from eigenaugen.src.gitrepo import DiffStat
 from eigenaugen.src.local import LocalChange
-from eigenaugen.src.prepare import Prepared
+from eigenaugen.src.prepare import Gathered, Materials, Prepared
 from eigenaugen.src.reviewer import Review, RunStats
+from eigenaugen.src.stacks import Relation, Stack, StackMember, StackSource
 
 PR = PullRequest.from_url("https://github.com/o/r/pull/1", "a" * 40, "b" * 40)
 
@@ -146,23 +147,69 @@ def test_bad_context_refs_exit_with_usage(argv, capsys):
     assert "OWNER/REPO#NUMBER" in capsys.readouterr().err
 
 
-def fake_review(monkeypatch, unread, key=PR.key):
-    """Fakes for the PR lookup, preparation, and the agent run."""
-    plan = DiffPlan.build("diff --git a/a b/a\n@@ -0,0 +1 @@\n+x\n", {})
-    context = ReviewContext(key, {}, (), "c")
-    prepared = Prepared(context, Path("c"), plan, ())
+PLAN = DiffPlan.build("diff --git a/a b/a\n@@ -0,0 +1 @@\n+x\n", {})
+
+
+def context_pull(key: str, changed_files: int = 1) -> ContextPull:
+    # A local change has no URL.
+    owner_repo, _, number = key.partition("#")
+    return ContextPull(
+        key=key,
+        url=f"https://github.com/{owner_repo}/pull/{number}" if number else "",
+        base_sha="a" * 40,
+        head_sha="b" * 40,
+        merge_base_sha="c" * 40,
+        behind_by=0,
+        role=Role.REVIEWED,
+        state="OPEN",
+        changed_files=changed_files,
+        additions=1,
+        deletions=0,
+        repo_dir="src",
+        diff_file="d",
+    )
+
+
+def fake_reviews(monkeypatch, unread_by_key, empty=(), failing=()):
+    """Fakes for the PR lookup, preparation, and the agent runs: one review
+    per key of UNREAD_BY_KEY, in order. Keys in EMPTY change no files; the
+    agent fails on keys in FAILING."""
+    keys = tuple(unread_by_key)
+    pulls = {key: context_pull(key, 0 if key in empty else 1) for key in keys}
+    gathered = Gathered(keys[0], None, (), (), {}, keys)
+    materials = Materials(gathered, pulls, {})
+    reviewed = []
+
+    def for_review(materials, key, ws, number):
+        reviewed.append((key, number))
+        context = ReviewContext(key, {key: pulls[key]}, (), "c")
+        return Prepared(context, Path("c"), PLAN, (), Path("src"))
+
     monkeypatch.setattr(cli.github, "resolve", lambda target: Resolved(PR, 1, 1, 0))
-    monkeypatch.setattr(cli.prepare, "prepare", lambda *a, **kw: prepared)
-    monkeypatch.setattr(cli.prepare, "prepare_local", lambda *a, **kw: prepared)
+    monkeypatch.setattr(cli.prepare, "gather", lambda *a, **kw: gathered)
+    monkeypatch.setattr(cli.prepare, "materialize", lambda *a, **kw: materials)
+    monkeypatch.setattr(cli.prepare, "for_review", for_review)
+    local_context = ReviewContext(keys[0], {}, (), "c")
+    local_prepared = Prepared(local_context, Path("c"), PLAN, (), Path("src"))
+    monkeypatch.setattr(cli.prepare, "prepare_local", lambda *a, **kw: local_prepared)
     monkeypatch.setattr(cli.report, "context_line", lambda context: None)
     stats = RunStats("s", "m", 0.0, 1, {}, {})
     runs = []
 
-    def review(*a, **kw):
+    def review(prepared, ws, **kw):
+        key = prepared.context.reviewed
+        if key in failing:
+            raise EigenaugenError(f"agent failed on {key}")
         runs.append(kw)
-        return Review("## Verdict\nok", stats, unread, 2)
+        return Review(f"## Verdict\nok {key}", stats, unread_by_key[key], 2)
 
     monkeypatch.setattr(cli.reviewer, "review", review)
+    return runs, reviewed
+
+
+def fake_review(monkeypatch, unread, key=PR.key):
+    """Fakes for one review of KEY."""
+    runs, _ = fake_reviews(monkeypatch, {key: unread})
     return runs
 
 
@@ -184,7 +231,10 @@ def test_complete_review_is_posted(monkeypatch, no_preflight, capsys):
     assert cli.main(["review", "1", "--post"]) == ExitCode.OK
     assert "- Diff: 1 file, +1 -0; 1 review page in 1 chunk; all read" in posted[0]
     assert "--resume" not in posted[0]
-    assert "--resume s" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "--resume s" in out
+    # A lone review's report has no title.
+    assert out.startswith("## Verdict\nok")
 
 
 def test_errors_exit_nonzero_without_traceback(monkeypatch, no_preflight, capsys):
@@ -194,6 +244,154 @@ def test_errors_exit_nonzero_without_traceback(monkeypatch, no_preflight, capsys
     monkeypatch.setattr(cli.github, "resolve", boom)
     assert cli.main(["review", "1"]) == ExitCode.ERROR
     assert "gh failed" in capsys.readouterr().err
+
+
+STACK_URL = "https://github.com/o/r/stack/350"
+
+
+@pytest.mark.parametrize(
+    "url,target",
+    [
+        (STACK_URL, StackTarget("github.com", "o", "r", 350)),
+        (f"{STACK_URL}/?tab=x", StackTarget("github.com", "o", "r", 350)),
+        (
+            "https://ghe.example/o/r/stack/7#top",
+            StackTarget("ghe.example", "o", "r", 7),
+        ),
+    ],
+)
+def test_stack_url_targets(url, target):
+    args = cli.parse_args(["review", url, "--related", "x/y#5"])
+    assert (args.stack_target, args.pull) == (target, None)
+    assert args.stack_target.url == target.url
+    assert args.related_refs == [PullTarget("5", "x/y")]
+
+
+def test_pr_targets_are_no_stack_urls():
+    args = cli.parse_args(["review", "2", "--target-only"])
+    assert (args.stack_target, args.pull, args.target_only) == (
+        None,
+        PullTarget("2"),
+        True,
+    )
+    assert not cli.parse_args(["review", "2"]).target_only
+
+
+@pytest.mark.parametrize(
+    "extra,message",
+    [
+        (["--stack", "1,2"], "--stack cannot be used with a stack URL"),
+        (["--target-only"], "--target-only needs a PR as TARGET"),
+    ],
+)
+def test_stack_url_rejects_conflicting_options(extra, message, capsys):
+    with pytest.raises(SystemExit) as exc:
+        cli.parse_args(["review", STACK_URL, *extra])
+    assert exc.value.code == 2
+    assert message in capsys.readouterr().err
+
+
+def capture_posts(monkeypatch) -> list[tuple[str, str]]:
+    posted = []
+
+    def post_review(pr, body):
+        posted.append((pr.key, body))
+        return f"{pr.url}#review"
+
+    monkeypatch.setattr(cli.github, "post_review", post_review)
+    return posted
+
+
+def test_each_pr_of_a_run_is_reviewed_and_posted(monkeypatch, no_preflight, capsys):
+    _, reviewed = fake_reviews(monkeypatch, {"o/r#1": {}, "o/r#2": {}})
+    posted = capture_posts(monkeypatch)
+    assert cli.main(["review", "1", "--post"]) == ExitCode.OK
+    assert reviewed == [("o/r#1", 0), ("o/r#2", 1)]
+    assert [key for key, _ in posted] == ["o/r#1", "o/r#2"]
+    assert posted[1][1].startswith("## Verdict\nok o/r#2")
+    captured = capsys.readouterr()
+    assert captured.out.startswith(
+        "# https://github.com/o/r/pull/1\n\n## Verdict\nok o/r#1"
+    )
+    assert "\n\n# https://github.com/o/r/pull/2\n\n## Verdict\nok o/r#2" in captured.out
+    assert "2 reviews, bottom first: o/r#1, o/r#2" in captured.err
+    assert "review 2 of 2: o/r#2" in captured.err
+
+
+def test_a_failed_review_fails_the_run_not_the_rest(monkeypatch, no_preflight, capsys):
+    unread = {"o/r#1": {1: [1]}, "o/r#2": {}, "o/r#3": {}, "o/r#4": {}}
+    _, reviewed = fake_reviews(
+        monkeypatch, unread, empty=("o/r#3",), failing=("o/r#2",)
+    )
+    posted = capture_posts(monkeypatch)
+    assert cli.main(["review", "1", "--post"]) == ExitCode.ERROR
+    # Unread, failed, and empty PRs are not posted; the review after them is.
+    assert [key for key, _ in posted] == ["o/r#4"]
+    assert [key for key, _ in reviewed] == ["o/r#1", "o/r#2", "o/r#4"]
+    err = capsys.readouterr().err
+    assert "o/r#1: the review left diff pages unread after 2 runs" in err
+    assert "o/r#2: agent failed on o/r#2" in err
+    assert "o/r#3: no changed files; not reviewed" in err
+
+
+def test_a_lone_failed_review_reports_as_before(monkeypatch, no_preflight, capsys):
+    fake_reviews(monkeypatch, {PR.key: {}}, failing=(PR.key,))
+    assert cli.main(["review", "1"]) == ExitCode.ERROR
+    captured = capsys.readouterr()
+    assert captured.err.rstrip().endswith(f"[ERROR] agent failed on {PR.key}")
+    assert "reviews, bottom first" not in captured.err
+
+
+def stack_of(*numbers: int) -> Stack:
+    members = tuple(
+        StackMember(
+            Resolved(
+                PullRequest.from_url(
+                    f"https://github.com/o/r/pull/{n}", "a" * 40, "b" * 40
+                ),
+                1,
+                1,
+                0,
+            ),
+            position,
+            Relation.THIS if position == 1 else Relation.ABOVE,
+        )
+        for position, n in enumerate(numbers, 1)
+    )
+    return Stack(StackSource.GITHUB, members[0].pull.pr.key, 350, members)
+
+
+def test_stack_url_starts_from_its_bottom_open_pr(monkeypatch, no_preflight, capsys):
+    fake_reviews(monkeypatch, {"o/r#3": {}, "o/r#4": {}})
+    monkeypatch.setattr(cli.github, "resolve", pytest.fail)
+    stack = stack_of(3, 4)
+    looked_up = []
+    monkeypatch.setattr(
+        cli.stacks, "from_url", lambda target: looked_up.append(target) or stack
+    )
+    gathered = cli.prepare.gather
+    requests = []
+
+    def gather(reviewed, request, on_progress):
+        requests.append((reviewed, request))
+        return gathered(reviewed, request, on_progress)
+
+    monkeypatch.setattr(cli.prepare, "gather", gather)
+    assert cli.main(["review", STACK_URL]) == ExitCode.OK
+    assert looked_up == [StackTarget("github.com", "o", "r", 350)]
+    reviewed, request = requests[0]
+    assert reviewed is stack.members[0].pull
+    assert request.known_stack is stack and not request.target_only
+    assert f"{STACK_URL}: GitHub stack #350, 2 PRs" in capsys.readouterr().err
+
+
+def test_stack_url_without_open_prs_has_nothing_to_review(
+    monkeypatch, no_preflight, capsys
+):
+    monkeypatch.setattr(cli.stacks, "from_url", lambda target: None)
+    monkeypatch.setattr(cli.prepare, "gather", pytest.fail)
+    assert cli.main(["review", STACK_URL]) == ExitCode.OK
+    assert f"{STACK_URL}: no open PRs; nothing to review" in capsys.readouterr().err
 
 
 def test_review_local_arguments():
@@ -277,7 +475,7 @@ def test_review_local_prints_the_report(monkeypatch, local_preflight, capsys):
     assert runs[0]["destination"] == "stdout"
     captured = capsys.readouterr()
     assert captured.out.startswith(
-        "## Verdict\nok\n\n---\nReviewed commit `bbbbbbbbbbbb`"
+        "## Verdict\nok local\n\n---\nReviewed commit `bbbbbbbbbbbb`"
     )
     assert "- Diff: 1 file, +1 -0; 1 review page in 1 chunk; all read" in captured.out
     assert "topic at bbbbbbbbbbbb since main (merge base cccccccccccc): 1 commit" in (

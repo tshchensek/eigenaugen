@@ -11,6 +11,7 @@
   - [Review axes](#review-axes)
   - [Large diffs](#large-diffs)
   - [Stacks and related PRs](#stacks-and-related-prs)
+  - [Whole-stack reviews](#whole-stack-reviews)
   - [How it works](#how-it-works)
   - [Sandbox](#sandbox)
   - [Layout](#layout)
@@ -113,32 +114,40 @@ eigenaugen review -h                  # help
 eigenaugen --version                  # installed version
 
 # stacks and related PRs
+eigenaugen review https://github.com/OWNER/REPO/stack/350   # every open PR of a stack
 eigenaugen review 122 --stack 120,121,122,123   # stack given, bottom first
-eigenaugen review 122 --related OTHER/REPO#45   # cross-check a PR elsewhere
+eigenaugen review 122 --related OTHER/REPO#45   # also review a PR elsewhere
 eigenaugen review 122 --no-stack                # skip stack discovery
+eigenaugen review 122 --target-only             # this PR alone, the rest as context
 ```
 
 | Argument / option | Default                | Meaning                                                      |
 |-------------------|------------------------|--------------------------------------------------------------|
-| `TARGET`          | required               | PR number (inside a clone), PR URL, or `OWNER/REPO`          |
+| `TARGET`          | required               | PR number (inside a clone), PR URL, `OWNER/REPO`, or GitHub stack URL |
 | `NUMBER`          | --                     | PR number; only after `OWNER/REPO`                           |
 | `--post`          | off                    | post the report as a COMMENT review on the reviewed commit   |
 | `--model`         | `opus` (latest stable) | model alias or ID                                            |
 | `--effort`        | `xhigh`                | `low`, `medium`, `high`, `xhigh`, `max`                      |
 | `--stack PR,...`  | discovered             | TARGET's stack, bottom first, TARGET included; replaces discovery |
-| `--related PR`    | none                   | related PR, any repository, cross-checked like a stack member; repeatable |
+| `--related PR`    | none                   | related PR, any repository, reviewed too and cross-checked like a stack member; repeatable |
 | `--no-stack`      | off                    | discover no stacks (TARGET's or related PRs')                |
+| `--target-only`   | off                    | review TARGET alone; its stack and related PRs are cross-checked, not reviewed |
 
 * PR URLs may end in `/changes` or `/files` (older name of the same
   tab), a query, or a fragment, as copied from the browser.
 * `OWNER/REPO` also takes `HOST/OWNER/REPO` for GitHub Enterprise.
 * `PR` in `--stack` and `--related`: `NUMBER` (TARGET's repository), a
   PR URL, or `[HOST/]OWNER/REPO#NUMBER`.
+* Stack URL: `https://HOST/OWNER/REPO/stack/NUMBER`, as GitHub shows a
+  stack; may end in `/`, a query, or a fragment. Not with `--stack` or
+  `--target-only`. Which reviews run: [Whole-stack reviews](#whole-stack-reviews).
 
 * Needs `claude` logged in with a claude.ai account; API keys in the
   environment are ignored. Needs `gh` authenticated.
 * Exit codes: `0` report printed (or nothing to review), `1` error or
   diff not fully read (report printed, never posted), `130` interrupted.
+  With several reviews, `1` if any of them failed or left its diff
+  unread; the reviews after it still run.
 
 ### Review a local change
 Reviews commits on your machine, for example before you push or open a
@@ -226,13 +235,38 @@ stack members are left out.
 Every PR is pinned like the reviewed one. Each repository gets one
 blob-less clone; only the reviewed PR's head is checked out.
 
+### Whole-stack reviews
+One run reviews every PR of TARGET's stack, and every related PR, when:
+* TARGET is a stack URL: the stack's open PRs, read with
+  `GET /repos/OWNER/REPO/stacks/NUMBER`
+  (https://docs.github.com/en/rest/pulls/stacks#get-a-pull-request-stack);
+* TARGET's stack is a GitHub stack, found by discovery; or
+* PRs are named with `--related`.
+
+`--target-only` reviews TARGET alone; a branch chain or `--stack` without
+`--related` does too.
+
+| What | Rule |
+|------|------|
+| reviewed | each open PR of TARGET's stack, bottom first, then each `--related` PR not in it; each PR once |
+| not reviewed | related PRs' own stacks (cross-checked only); merged and closed PRs; PRs without changed files (warning) |
+| context | each review is the review of one PR, as if it were TARGET: its stack seen from its own position, the other named PRs (TARGET, `--related`) as related PRs, their stacks as context |
+| branch chains | a chain that forks above TARGET: each PR's stack is its own line, the PRs it builds on and those built on it |
+| reports | one per PR, in review order; on stdout each starts with `# <PR URL>`; same report and footer as a lone review |
+| `--post` | each complete report goes to its own PR, as soon as its review ends |
+| failures | a failed or incomplete review is not posted and fails the run (exit `1`); the reviews after it still run |
+| cost | one agent run per PR; PRs, clones, and diffs are gathered once |
+
 ### How it works
-1. `gh pr view` resolves the PR and pins its base and head commits.
+1. `gh pr view` resolves the PR and pins its base and head commits. For a
+   stack URL, the stack's bottom open PR stands in for TARGET.
 2. Stack discovery and `--related` add context PRs, each pinned too.
    GitHub's compare API gives each PR's merge base.
 3. One shallow, blob-less clone per repository goes into a private
    temp directory, deleted on exit; the reviewed head is checked out.
-   Local clones are never touched. Diffs are computed locally.
+   Local clones are never touched. Diffs are computed locally. Several
+   reviews share the clones; each checks out its own PR's head, and
+   steps 4 to 8 run for one PR after the other.
 4. `eigenaugen.src.agent_sdk` drives `claude` the way the Claude Agent SDK
    does: options become CLI flags, the prompt is a stream-json message
    on stdin, stdout is parsed into typed messages.
@@ -265,7 +299,7 @@ blob-less clone; only the reviewed PR's head is checked out.
    | Context   | stacks found or given, related PRs; omitted when there are none |
    | model     | main agent's model, resolved from the alias                   |
    | cost      | CLI's `total_cost_usd`: API list price over all models; a claude.ai plan is not billed per run |
-   | time      | wall clock of the whole run: lookup, checkout, review         |
+   | time      | wall clock of the whole run: lookup, checkout, review; with several reviews, each review's own, the first's including lookup and clones |
    | turns     | agent turns, summed over the session's results and resumptions |
    | Models    | CLI's per-model cost: main agent, subagents, and the CLI's own helper calls (`WebSearch` runs on haiku) |
    | Subagents | subagents spawned, by type                                    |
@@ -329,7 +363,7 @@ characters.
 | `scripts/release.sh`           | version bump check, releases (CI runs both)          |
 | `eigenaugen/src/cli.py`        | `eigenaugen review`, `review-local` arguments, orchestration |
 | `eigenaugen/src/prepare.py`    | gathers the review's PRs, clones, diffs, context     |
-| `eigenaugen/src/stacks.py`     | stack discovery: GitHub stacks, branch chains, `--stack` |
+| `eigenaugen/src/stacks.py`     | stack discovery: GitHub stacks, branch chains, `--stack`, stack URLs |
 | `eigenaugen/src/local.py`      | local changes: trunk, base, head, merge base, warnings, commit messages |
 | `eigenaugen/src/gitrepo.py`    | local clones: fetch, checkout, diff, files, attributes, history |
 | `eigenaugen/src/diffs.py`      | unified diff parsing                                 |

@@ -12,14 +12,14 @@ from typing import Any
 
 from eigenaugen.src import proc
 from eigenaugen.src.constants import GH_BIN
-from eigenaugen.src.errors import EigenaugenError
+from eigenaugen.src.errors import CommandError, EigenaugenError
 
 # All patterns are matched with fullmatch: `$` would also accept a trailing
 # newline.
-PR_URL_PARTS = (
-    r"https://(?P<host>[^/\s?#]+)/(?P<owner>[^/\s?#]+)/(?P<repo>[^/\s?#]+)"
-    r"/pull/(?P<number>[0-9]+)"
-)
+REPO_URL_PARTS = r"https://(?P<host>[^/\s?#]+)/(?P<owner>[^/\s?#]+)/(?P<repo>[^/\s?#]+)"
+PR_URL_PARTS = REPO_URL_PARTS + r"/pull/(?P<number>[0-9]+)"
+# What a URL copied from a browser may end in: a slash, query, or fragment.
+PASTED_URL_TAIL = r"/?(?:[?#]\S*)?"
 # Canonical PR URL, as gh reports it.
 PR_URL_RE = re.compile(PR_URL_PARTS + "/?")
 # PR tabs a pasted browser URL may end in; `files` is the older name of
@@ -27,12 +27,18 @@ PR_URL_RE = re.compile(PR_URL_PARTS + "/?")
 PR_TABS = ("changes", "files")
 # A PR URL as copied from a browser: optional tab, query, or fragment.
 PASTED_PR_URL_RE = re.compile(
-    PR_URL_PARTS + rf"(?:/(?:{'|'.join(PR_TABS)}))?/?(?:[?#]\S*)?"
+    PR_URL_PARTS + rf"(?:/(?:{'|'.join(PR_TABS)}))?" + PASTED_URL_TAIL
+)
+# A GitHub stack's page, e.g. https://github.com/OWNER/REPO/stack/350, as
+# copied from a browser. The number is the REST API's stack_number.
+STACK_PATH = "stack"
+STACK_URL_RE = re.compile(
+    REPO_URL_PARTS + rf"/{STACK_PATH}/(?P<number>[1-9][0-9]*)" + PASTED_URL_TAIL
 )
 # [HOST/]OWNER/REPO, the form `gh --repo` takes.
 REPO_RE = re.compile(r"(?:[^/\s]+/)?[^/\s]+/[^/\s]+")
 PR_NUMBER_RE = re.compile(r"[1-9][0-9]*")
-TARGET_USAGE = "expected NUMBER, a pull request URL, or OWNER/REPO NUMBER"
+TARGET_USAGE = "expected NUMBER, a pull request or stack URL, or OWNER/REPO NUMBER"
 # A PR named in --stack or --related: [HOST/]OWNER/REPO#NUMBER.
 REPO_PR_RE = re.compile(
     r"(?P<repo>(?:[^/\s#]+/)?[^/\s#]+/[^/\s#]+)#(?P<number>[1-9][0-9]*)"
@@ -93,11 +99,47 @@ STDIN_PATH = "-"
 # https://docs.github.com/en/rest/commits/commits#compare-two-commits
 COMPARE_QUERY = "?per_page=1"
 COMPARE_JQ = "{merge_base: .merge_base_commit.sha, behind_by: .behind_by}"
+# A stack's PRs come bottom first; REST states are `open` and `closed`.
+# https://docs.github.com/en/rest/pulls/stacks#get-a-pull-request-stack
+REST_OPEN_STATE = "open"
+STACK_OPEN_PRS_JQ = (
+    f'[.pull_requests[] | select(.state == "{REST_OPEN_STATE}") | .number]'
+)
 GRAPHQL_ENDPOINT = "graphql"
 
 
 def pr_url(host: str, owner: str, repo: str, number: int | str) -> str:
     return f"https://{host}/{owner}/{repo}/pull/{number}"
+
+
+@dataclass(frozen=True)
+class StackTarget:
+    """A GitHub stack of pull requests, named by its URL."""
+
+    host: str
+    owner: str
+    repo: str
+    number: int
+
+    @property
+    def url(self) -> str:
+        return (
+            f"https://{self.host}/{self.owner}/{self.repo}/{STACK_PATH}/{self.number}"
+        )
+
+    @property
+    def repo_spec(self) -> str:
+        """[HOST/]OWNER/REPO as gh expects it."""
+        return f"{self.host}/{self.owner}/{self.repo}"
+
+
+def parse_stack_url(text: str) -> StackTarget | None:
+    """The stack TEXT names, if it is a stack URL."""
+    match = STACK_URL_RE.fullmatch(text)
+    if match is None:
+        return None
+    host, owner, repo, number = match.group("host", "owner", "repo", "number")
+    return StackTarget(host, owner, repo, int(number))
 
 
 @dataclass(frozen=True)
@@ -254,8 +296,12 @@ def _view(ref: str, repo: str | None, fields: tuple[str, ...]) -> dict:
     return _parse_json(proc.run(argv), "gh pr view")
 
 
+def _host_api(host: str, endpoint: str, *flags: str, **kwargs: Any) -> str:
+    return proc.run([GH_BIN, "api", "--hostname", host, *flags, endpoint], **kwargs)
+
+
 def _api(pr: PullRequest, endpoint: str, *flags: str, **kwargs: Any) -> str:
-    return proc.run([GH_BIN, "api", "--hostname", pr.host, *flags, endpoint], **kwargs)
+    return _host_api(pr.host, endpoint, *flags, **kwargs)
 
 
 def resolve(target: PullTarget) -> Resolved:
@@ -272,6 +318,21 @@ def compare(pr: PullRequest) -> Comparison:
     if not isinstance(sha, str) or not SHA_RE.fullmatch(sha):
         raise EigenaugenError(f"{pr.key}: compare returned no merge base: {data}")
     return Comparison(sha, int(data.get("behind_by") or 0))
+
+
+def stack_open_numbers(stack: StackTarget) -> list[int]:
+    """Numbers of STACK's open PRs, bottom first.
+    https://docs.github.com/en/rest/pulls/stacks#get-a-pull-request-stack
+    """
+    endpoint = f"repos/{stack.owner}/{stack.repo}/stacks/{stack.number}"
+    try:
+        out = _host_api(stack.host, endpoint, "--jq", STACK_OPEN_PRS_JQ)
+    except CommandError as exc:
+        raise EigenaugenError(f"{stack.url}: cannot read the stack: {exc}") from exc
+    numbers = _parse_json(out, "gh api stacks")
+    if not isinstance(numbers, list) or not all(isinstance(n, int) for n in numbers):
+        raise EigenaugenError(f"{stack.url}: unexpected stack data: {numbers}")
+    return numbers
 
 
 def graphql(host: str, query: str, **variables: str | int) -> dict:

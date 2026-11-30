@@ -2,7 +2,7 @@ import pytest
 
 from eigenaugen.src import stacks
 from eigenaugen.src.errors import EigenaugenError
-from eigenaugen.src.github import Resolved
+from eigenaugen.src.github import Resolved, StackTarget
 from eigenaugen.src.stacks import Relation, StackSource
 
 
@@ -90,8 +90,9 @@ def test_github_stack_keeps_open_members_in_order(monkeypatch):
     assert stack.describe() == "GitHub stack #577, 3 PRs"
 
 
-def test_branch_chain_when_no_github_stack(monkeypatch):
-    fake = use(
+def branch_tree(monkeypatch) -> FakeGraphQL:
+    """#10 <- #11 <- #12 <- {#13 <- #15 (fork), #14}: forks above #12."""
+    return use(
         monkeypatch,
         FakeGraphQL(
             by_head={
@@ -111,6 +112,10 @@ def test_branch_chain_when_no_github_stack(monkeypatch):
             },
         ),
     )
+
+
+def test_branch_chain_when_no_github_stack(monkeypatch):
+    fake = branch_tree(monkeypatch)
     stack = stacks.discover(pull(12, "feat-2", "feat-3"))
     assert stack.source == StackSource.BRANCHES
     assert positions(stack) == [
@@ -159,3 +164,117 @@ def test_explicit_stack_validates(monkeypatch):
     other = pull(4, "main", "x", repo="o/other")
     with pytest.raises(EigenaugenError, match="--related"):
         stacks.explicit(b, [b, other])
+
+
+def test_anchored_github_stack_relates_to_the_new_anchor(monkeypatch):
+    native = {
+        "number": 577,
+        "entries": {
+            "totalCount": 3,
+            "nodes": [
+                {"position": n - 10, "pullRequest": node(n, f"b{n - 1}", f"b{n}")}
+                for n in (11, 12, 13)
+            ],
+        },
+    }
+    use(monkeypatch, FakeGraphQL(native=native))
+    stack = stacks.discover(pull(11, "b10", "b11"))
+    assert stack.anchored("o/r#11") is stack
+    seen = stack.anchored("o/r#12")
+    assert (seen.source, seen.number, seen.anchor) == (
+        StackSource.GITHUB,
+        577,
+        "o/r#12",
+    )
+    assert positions(seen) == [
+        (11, 1, Relation.BELOW),
+        (12, 2, Relation.THIS),
+        (13, 3, Relation.ABOVE),
+    ]
+    assert seen.keys == ["o/r#11", "o/r#12", "o/r#13"]
+
+
+def test_anchored_branch_tree_keeps_the_new_anchors_line(monkeypatch):
+    branch_tree(monkeypatch)
+    stack = stacks.discover(pull(12, "feat-2", "feat-3"))
+    # #14 forks off #12 beside #13: neither below nor above #13 or #15.
+    assert positions(stack.anchored("o/r#13")) == [
+        (10, 1, Relation.BELOW),
+        (11, 2, Relation.BELOW),
+        (12, 3, Relation.BELOW),
+        (13, 4, Relation.THIS),
+        (15, 5, Relation.ABOVE),
+    ]
+    assert positions(stack.anchored("o/r#15")) == [
+        (10, 1, Relation.BELOW),
+        (11, 2, Relation.BELOW),
+        (12, 3, Relation.BELOW),
+        (13, 4, Relation.BELOW),
+        (15, 5, Relation.THIS),
+    ]
+    assert positions(stack.anchored("o/r#14")) == [
+        (10, 1, Relation.BELOW),
+        (11, 2, Relation.BELOW),
+        (12, 3, Relation.BELOW),
+        (14, 4, Relation.THIS),
+    ]
+    assert positions(stack.anchored("o/r#10")) == [
+        (10, 1, Relation.THIS),
+        *((n, p, Relation.ABOVE) for n, p in ((11, 2), (12, 3), (13, 4), (14, 4))),
+        (15, 5, Relation.ABOVE),
+    ]
+
+
+STACK_URL = StackTarget("github.com", "o", "r", 577)
+
+
+def url_stack(monkeypatch, numbers, native):
+    monkeypatch.setattr(stacks.github, "stack_open_numbers", lambda target: numbers)
+    monkeypatch.setattr(
+        stacks.github,
+        "resolve",
+        lambda ref: (
+            pull(int(ref.ref), "main", "a") if ref.repo == "github.com/o/r" else None
+        ),
+    )
+    return use(monkeypatch, FakeGraphQL(native=native))
+
+
+def test_stack_url_anchors_at_the_bottom_open_pr(monkeypatch):
+    native = {
+        "number": 577,
+        "entries": {
+            "totalCount": 3,
+            "nodes": [
+                {"position": 1, "pullRequest": node(11, "main", "a", state="MERGED")},
+                {"position": 2, "pullRequest": node(12, "a", "b")},
+                {"position": 3, "pullRequest": node(13, "b", "c")},
+            ],
+        },
+    }
+    fake = url_stack(monkeypatch, [12, 13], native)
+    stack = stacks.from_url(STACK_URL)
+    assert (stack.source, stack.number, stack.anchor) == (
+        StackSource.GITHUB,
+        577,
+        "o/r#12",
+    )
+    assert positions(stack) == [(12, 2, Relation.THIS), (13, 3, Relation.ABOVE)]
+    assert fake.calls[0][1]["number"] == 12
+
+
+def test_stack_url_without_open_prs(monkeypatch):
+    fake = url_stack(monkeypatch, [], None)
+    assert stacks.from_url(STACK_URL) is None
+    assert fake.calls == []
+
+
+@pytest.mark.parametrize("number", [578, None])
+def test_stack_url_fails_when_the_pr_left_the_stack(monkeypatch, number):
+    native = None
+    if number is not None:
+        nodes = [{"position": 1, "pullRequest": node(12, "main", "a")}]
+        native = {"number": number, "entries": {"totalCount": 1, "nodes": nodes}}
+    url_stack(monkeypatch, [12], native)
+    with pytest.raises(EigenaugenError, match="o/r#12 left GitHub stack #577"):
+        stacks.from_url(STACK_URL)

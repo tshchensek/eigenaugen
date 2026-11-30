@@ -15,6 +15,7 @@ from eigenaugen.src import (
     prompt_loader,
     report,
     reviewer,
+    stacks,
 )
 from eigenaugen.src.constants import (
     CLAUDE_BIN,
@@ -31,9 +32,10 @@ from eigenaugen.src.constants import (
     ExitCode,
 )
 from eigenaugen.src.errors import CommandError, EigenaugenError
-from eigenaugen.src.github import PullTarget
-from eigenaugen.src.prepare import Prepared
+from eigenaugen.src.github import PullTarget, Resolved
+from eigenaugen.src.prepare import Materials, Prepared
 from eigenaugen.src.reviewer import Review
+from eigenaugen.src.stacks import Stack
 from eigenaugen.src.text import plural
 from eigenaugen.src.workspace import Workspace, workspace
 
@@ -43,7 +45,10 @@ REVIEW_OUTPUTS = "The report goes to stdout, progress to stderr."
 HELP_INDENT = "  "
 REVIEW_CONTEXT = (
     "Its stack (GitHub stacked PRs, or a chain of base and head branches) is\n"
-    "found and cross-checked, as are PRs named with --related."
+    "found and cross-checked, as are PRs named with --related.\n"
+    "For a GitHub stack (found, or named by its URL) or PRs named with\n"
+    "--related, each PR of the stack and each related PR gets its own review\n"
+    "and report, bottom first; --target-only reviews TARGET alone."
 )
 REVIEW_EXAMPLES = """\
 examples:
@@ -53,8 +58,13 @@ examples:
   eigenaugen review OWNER/REPO 123
   eigenaugen review 123 --post                             # also post it to the PR
   eigenaugen review 122 --stack 120,121,122,123            # stack given, bottom first
-  eigenaugen review 122 --related OTHER/REPO#45            # cross-check another repo's PR
+  eigenaugen review 122 --related OTHER/REPO#45            # also review another repo's PR
+  eigenaugen review https://github.com/OWNER/REPO/stack/350
+  eigenaugen review 122 --target-only                      # this PR alone, its stack as context
 """
+# In a run of several reviews, each report on stdout starts with its PR.
+REPORT_TITLE = "# {url}\n\n"
+REPORTS_SEPARATOR = "\n"
 REF_LIST_SEPARATOR = ","
 PR_REF_HELP = "PR: NUMBER (same repository), URL, or OWNER/REPO#NUMBER"
 LOCAL_INTRO = "Review local commits along these axes:"
@@ -165,7 +175,7 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     review.add_argument(
         "target",
         metavar="TARGET",
-        help="PR number (inside a clone), PR URL, or OWNER/REPO",
+        help="PR number (inside a clone), PR URL, OWNER/REPO, or GitHub stack URL",
     )
     review.add_argument(
         "number", nargs="?", metavar="NUMBER", help="PR number, after OWNER/REPO"
@@ -191,7 +201,8 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
         default=[],
         help=(
             "a related PR, e.g. in another repository, cross-checked like a "
-            f"stack member; its stack too. Repeatable. {PR_REF_HELP}"
+            "stack member and reviewed too; its stack is cross-checked only. "
+            f"Repeatable. {PR_REF_HELP}"
         ),
     )
     review.add_argument(
@@ -199,12 +210,32 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
         action="store_true",
         help="do not discover stacks (TARGET's or related PRs')",
     )
+    review.add_argument(
+        "--target-only",
+        action="store_true",
+        help=(
+            "review TARGET alone; its stack and related PRs are cross-checked, "
+            "not reviewed"
+        ),
+    )
     _add_review_local(commands)
     args = parser.parse_args(argv)
     if args.command != Command.REVIEW:
         return args
+    args.stack_target = (
+        github.parse_stack_url(args.target) if args.number is None else None
+    )
+    if args.stack_target is not None:
+        if args.stack is not None:
+            review.error("--stack cannot be used with a stack URL, which names one")
+        if args.target_only:
+            review.error("--target-only needs a PR as TARGET, not a stack URL")
     try:
-        args.pull = github.parse_target(args.target, args.number)
+        args.pull = (
+            None
+            if args.stack_target is not None
+            else github.parse_target(args.target, args.number)
+        )
         args.stack_refs = (
             None
             if args.stack is None
@@ -269,18 +300,23 @@ def _report_parts(
     return (outcome.report, head_sha, effort, outcome.stats, elapsed_s, scope)
 
 
-def _log_unread(outcome: Review, suffix: str = "") -> None:
+def _log_unread(outcome: Review, suffix: str = "", prefix: str = "") -> None:
     log.error(
-        f"the review left diff pages unread after {outcome.rounds} runs: "
+        f"{prefix}the review left diff pages unread after {outcome.rounds} runs: "
         f"{coverage.describe(outcome.unread)}{suffix}"
     )
 
 
-def review(args: argparse.Namespace) -> ExitCode:
-    started = time.monotonic()
-    proc.require(GH_BIN, GIT_BIN, CLAUDE_BIN)
-    require_repo_context(args.pull)
-    reviewer.check_login()
+def _target(args: argparse.Namespace) -> tuple[Resolved, Stack | None] | None:
+    """The PR the review starts from, TARGET or a stack URL's bottom open
+    PR, and the stack the URL names; None when there is nothing to review."""
+    if args.stack_target is not None:
+        stack = stacks.from_url(args.stack_target)
+        if stack is None:
+            log.warn(f"{args.stack_target.url}: no open PRs; nothing to review")
+            return None
+        log.info(f"{args.stack_target.url}: {stack.describe()}")
+        return stack.members[0].pull, stack
     resolved = github.resolve(args.pull)
     pr = resolved.pr
     log.info(
@@ -289,29 +325,94 @@ def review(args: argparse.Namespace) -> ExitCode:
     )
     if resolved.changed_files == 0:
         log.warn("no changed files; nothing to review")
-        return ExitCode.OK
+        return None
+    return resolved, None
+
+
+def _review_one(
+    materials: Materials,
+    key: str,
+    number: int,
+    ws: Workspace,
+    args: argparse.Namespace,
+    started: float,
+) -> ExitCode:
+    """Review KEY, review NUMBER of the run; print its report, and post it
+    with --post. A run of several reviews titles each report."""
+    many = len(materials.gathered.reviews) > 1
     destination = Destination.GITHUB if args.post else Destination.STDOUT
+    prepared = prepare.for_review(materials, key, ws, number)
+    outcome = _run_agent(prepared, ws, args, destination)
+    pull = prepared.context.reviewed_pull
+    parts = _report_parts(prepared, outcome, pull.head_sha, args.effort, started)
+    title = REPORT_TITLE.format(url=pull.url) if many else ""
+    separator = REPORTS_SEPARATOR if many and number else ""
+    # Print first: if posting fails, the report is not lost.
+    print(f"{separator}{title}{report.compose(*parts)}", end="", flush=True)
+    if outcome.unread:
+        # Never post a review that did not read the whole diff.
+        suffix = "; not posted" if args.post else ""
+        _log_unread(outcome, suffix, f"{key}: " if many else "")
+        return ExitCode.ERROR
+    if args.post:
+        # PR readers cannot resume a session on this machine.
+        posted = github.post_review(pull.pr, report.compose(*parts, resume=False))
+        log.info(f"posted review: {posted}")
+    return ExitCode.OK
+
+
+def _review_all(
+    materials: Materials, ws: Workspace, args: argparse.Namespace, started: float
+) -> ExitCode:
+    """Review each PR of the run in turn, bottom first. A failed review of
+    several fails the run, not the reviews after it."""
+    keys = materials.gathered.reviews
+    many = len(keys) > 1
+    if many:
+        log.info(f"{len(keys)} reviews, bottom first: {', '.join(keys)}")
+    code = ExitCode.OK
+    for number, key in enumerate(keys):
+        if many:
+            log.info(f"review {number + 1} of {len(keys)}: {key}")
+        if materials.pulls[key].changed_files == 0:
+            log.warn(f"{key}: no changed files; not reviewed")
+        else:
+            try:
+                outcome = _review_one(materials, key, number, ws, args, started)
+                if outcome != ExitCode.OK:
+                    code = ExitCode.ERROR
+            except EigenaugenError as exc:
+                if not many:
+                    raise
+                log.error(f"{key}: {exc}")
+                code = ExitCode.ERROR
+        # Each footer times its own review; the first includes preparation.
+        started = time.monotonic()
+    return code
+
+
+def review(args: argparse.Namespace) -> ExitCode:
+    started = time.monotonic()
+    proc.require(GH_BIN, GIT_BIN, CLAUDE_BIN)
+    if args.pull is not None:
+        require_repo_context(args.pull)
+    reviewer.check_login()
+    target = _target(args)
+    if target is None:
+        return ExitCode.OK
+    resolved, known_stack = target
     request = prepare.Request(
         stack=args.stack_refs,
         related=args.related_refs,
         discover=not args.no_stack,
+        known_stack=known_stack,
+        target_only=args.target_only,
     )
     with workspace() as ws:
         log.info("gathering the PRs, clones, and diffs the review reads")
-        prepared = prepare.prepare(resolved, ws, request, on_progress=log.info)
-        outcome = _run_agent(prepared, ws, args, destination)
-    parts = _report_parts(prepared, outcome, pr.head_sha, args.effort, started)
-    # Print first: if posting fails, the report is not lost.
-    print(report.compose(*parts), end="", flush=True)
-    if outcome.unread:
-        # Never post a review that did not read the whole diff.
-        _log_unread(outcome, "; not posted" if args.post else "")
-        return ExitCode.ERROR
-    if args.post:
-        # PR readers cannot resume a session on this machine.
-        posted = github.post_review(pr, report.compose(*parts, resume=False))
-        log.info(f"posted review: {posted}")
-    return ExitCode.OK
+        gathered = prepare.gather(resolved, request, on_progress=log.info)
+        materials = prepare.materialize(gathered, ws, on_progress=log.info)
+        return _review_all(materials, ws, args, started)
 
 
 def review_local(args: argparse.Namespace) -> ExitCode:

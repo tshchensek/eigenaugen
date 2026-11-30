@@ -7,6 +7,8 @@ Sources, in order:
 2. Branch chain, as Graphite, git-town, spr, or hand-made stacks build
    it: each PR's base branch is the head branch of the PR below it.
 3. Explicit: the PRs given with --stack, bottom first.
+
+A stack URL names a GitHub stack directly (`from_url`).
 """
 
 from collections.abc import Sequence
@@ -15,7 +17,7 @@ from enum import StrEnum
 
 from eigenaugen.src import github, log
 from eigenaugen.src.errors import EigenaugenError
-from eigenaugen.src.github import PullState, Resolved
+from eigenaugen.src.github import PullState, PullTarget, Resolved, StackTarget
 
 # Upper bound on PRs taken into one stack; also bounds discovery queries.
 MAX_STACK_SIZE = 50
@@ -105,6 +107,34 @@ class Stack:
             case _:
                 return f"--stack, {size}"
 
+    @property
+    def keys(self) -> list[str]:
+        return [member.pull.pr.key for member in self.members]
+
+    def anchored(self, key: str) -> "Stack":
+        """This stack as seen from member KEY: relations relative to KEY.
+
+        A branch chain can fork above its anchor; seen from KEY, it holds
+        only KEY's line, the PRs KEY builds on and the PRs built on KEY,
+        as discovery from KEY would find it.
+        """
+        if key == self.anchor:
+            return self
+        if self.source == StackSource.BRANCHES:
+            below, above = _lineage(self.members, key)
+            members = tuple(
+                StackMember(m.pull, m.position, relation)
+                for m in self.members
+                if (relation := _line_relation(m.pull.pr.key, key, below, above))
+            )
+        else:
+            position = next(m.position for m in self.members if m.pull.pr.key == key)
+            members = tuple(
+                StackMember(m.pull, m.position, _relation(m.position, position))
+                for m in self.members
+            )
+        return Stack(self.source, key, self.number, members)
+
 
 def _relation(position: int, anchor_position: int) -> Relation:
     if position < anchor_position:
@@ -112,6 +142,37 @@ def _relation(position: int, anchor_position: int) -> Relation:
     if position > anchor_position:
         return Relation.ABOVE
     return Relation.THIS
+
+
+def _lineage(members: Sequence[StackMember], key: str) -> tuple[set[str], set[str]]:
+    """Keys of the branch-chain MEMBERS below KEY (its base, their bases,
+    ...) and above KEY (built on it, directly or transitively)."""
+    # Only a branch of the base repository can be another PR's base.
+    by_head = {m.pull.head_ref: m.pull for m in members if not m.pull.cross_repo}
+
+    def bases(pull: Resolved) -> list[str]:
+        chain: list[str] = []
+        while (base := by_head.get(pull.base_ref)) and base.pr.key not in chain:
+            chain.append(base.pr.key)
+            pull = base
+        return chain
+
+    below = set(bases(next(m.pull for m in members if m.pull.pr.key == key)))
+    above = {m.pull.pr.key for m in members if key in bases(m.pull)}
+    return below, above
+
+
+def _line_relation(
+    member: str, key: str, below: set[str], above: set[str]
+) -> Relation | None:
+    """MEMBER's relation to KEY; None off KEY's line."""
+    if member == key:
+        return Relation.THIS
+    if member in below:
+        return Relation.BELOW
+    if member in above:
+        return Relation.ABOVE
+    return None
 
 
 def _repo_vars(anchor: Resolved) -> dict[str, str]:
@@ -231,6 +292,21 @@ def discover(anchor: Resolved) -> Stack | None:
     if stack is None or len(stack.members) < 2:
         stack = _branch_stack(anchor)
     return stack if len(stack.members) > 1 else None
+
+
+def from_url(target: StackTarget) -> Stack | None:
+    """The GitHub stack TARGET names, anchored at its bottom open PR; None
+    when none of its PRs is open."""
+    numbers = github.stack_open_numbers(target)
+    if not numbers:
+        return None
+    anchor = github.resolve(PullTarget(str(numbers[0]), target.repo_spec))
+    stack = _github_stack(anchor)
+    if stack is None or stack.number != target.number:
+        raise EigenaugenError(
+            f"{anchor.pr.key} left GitHub stack #{target.number} during the lookup"
+        )
+    return stack
 
 
 def explicit(anchor: Resolved, pulls: Sequence[Resolved]) -> Stack:

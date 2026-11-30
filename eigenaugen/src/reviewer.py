@@ -143,8 +143,9 @@ def check_login() -> None:
 
 
 def build_options(
-    context_file: Path, ws: Workspace, model: str, effort: str
+    prepared: Prepared, ws: Workspace, model: str, effort: str
 ) -> ClaudeAgentOptions:
+    """The sandboxed session: file tools reach only PREPARED's checkout."""
     server = McpStdioServerConfig(
         command=sys.executable,
         args=[
@@ -152,7 +153,7 @@ def build_options(
             "-m",
             MCP_SERVER_MODULE,
             "--context",
-            str(context_file),
+            str(prepared.context_file),
         ],
         env={PYTHONPATH_ENV: str(PROJECT_ROOT)},
     )
@@ -166,7 +167,7 @@ def build_options(
         model=model,
         effort=effort,
         cwd=ws.session,
-        add_dirs=[ws.checkout],
+        add_dirs=[prepared.checkout],
         env=dict(ENV_OVERRIDES),
         extra_args=dict(SANDBOX_ARGS),
         cli_path=CLAUDE_BIN,
@@ -266,10 +267,7 @@ def context_table(context: ReviewContext) -> str:
 
 
 def build_prompt(
-    prepared: Prepared,
-    ws: Workspace,
-    destination: Destination,
-    caller_entrypoint: str,
+    prepared: Prepared, destination: Destination, caller_entrypoint: str
 ) -> str:
     """The launch message: user.md for a PR, local.md for a local change."""
     pull = prepared.context.reviewed_pull
@@ -278,7 +276,7 @@ def build_prompt(
         "base_sha": pull.base_sha,
         "merge_base_sha": pull.merge_base_sha,
         "head_sha": pull.head_sha,
-        "checkout": str(ws.checkout),
+        "checkout": str(prepared.checkout),
         "destination": destination,
         "caller_entrypoint": caller_entrypoint,
         "diff_summary": prepared.plan.summary(pull.key),
@@ -329,8 +327,8 @@ def review(
     """Run the agent until it has read every review page of the diff, or
     MAX_CONTINUATIONS resumed sessions did not get it there; return the
     sanitized report, stats, and what stayed unread."""
-    prompt = build_prompt(prepared, ws, destination, caller_entrypoint)
-    options = build_options(prepared.context_file, ws, model, effort)
+    prompt = build_prompt(prepared, destination, caller_entrypoint)
+    options = build_options(prepared, ws, model, effort)
     root_prefix = f"{ws.root}/"
     coverage_file = Path(prepared.context.coverage_file)
     key = prepared.context.reviewed

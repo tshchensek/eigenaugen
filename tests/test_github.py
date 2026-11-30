@@ -1,4 +1,6 @@
 import json
+import shutil
+import subprocess
 
 import pytest
 
@@ -215,3 +217,88 @@ def test_parse_target_accepts(args, expected):
 def test_parse_target_rejects(args):
     with pytest.raises(EigenaugenError, match="expected NUMBER"):
         github.parse_target(*args)
+
+
+STACK = github.StackTarget("github.com", "octo", "repo", 350)
+
+
+@pytest.mark.parametrize(
+    "text,expected",
+    [
+        ("https://github.com/octo/repo/stack/350", STACK),
+        ("https://github.com/octo/repo/stack/350/", STACK),
+        ("https://github.com/octo/repo/stack/350?tab=x#top", STACK),
+        (
+            "https://ghe.corp/o/r/stack/7",
+            github.StackTarget("ghe.corp", "o", "r", 7),
+        ),
+        ("https://github.com/octo/repo/stack/0", None),
+        ("https://github.com/octo/repo/stacks/350", None),
+        ("https://github.com/octo/repo/stack/350/x", None),
+        ("http://github.com/octo/repo/stack/350", None),
+        ("https://github.com/octo/repo/stack/350\n", None),
+        (URL, None),
+        ("350", None),
+    ],
+)
+def test_parse_stack_url(text, expected):
+    assert github.parse_stack_url(text) == expected
+
+
+def test_stack_url_round_trips():
+    assert STACK.url == "https://github.com/octo/repo/stack/350"
+    assert github.parse_stack_url(STACK.url) == STACK
+    assert STACK.repo_spec == "github.com/octo/repo"
+
+
+def test_stack_open_numbers_reads_the_stack(monkeypatch):
+    calls = []
+
+    def fake_run(argv, **_kw):
+        calls.append(argv)
+        return "[330, 333]"
+
+    monkeypatch.setattr(github.proc, "run", fake_run)
+    assert github.stack_open_numbers(STACK) == [330, 333]
+    argv = calls[0]
+    assert argv[-1] == "repos/octo/repo/stacks/350"
+    assert argv[argv.index("--hostname") + 1] == "github.com"
+    assert argv[argv.index("--jq") + 1] == github.STACK_OPEN_PRS_JQ
+
+
+@pytest.mark.parametrize("out", ['{"number": 1}', '["a"]', "null"])
+def test_stack_open_numbers_rejects_odd_data(monkeypatch, out):
+    monkeypatch.setattr(github.proc, "run", lambda argv, **kw: out)
+    with pytest.raises(EigenaugenError, match="unexpected stack data"):
+        github.stack_open_numbers(STACK)
+
+
+def test_stack_open_numbers_names_a_missing_stack(monkeypatch):
+    def not_found(argv, **_kw):
+        raise github.CommandError(argv, 1, "gh: Not Found (HTTP 404)")
+
+    monkeypatch.setattr(github.proc, "run", not_found)
+    with pytest.raises(EigenaugenError, match=f"{STACK.url}: cannot read the stack"):
+        github.stack_open_numbers(STACK)
+
+
+def test_stack_open_prs_jq_keeps_open_prs_in_order():
+    """The jq filter, run by jq when it is installed."""
+    jq = shutil.which("jq")
+    if jq is None:
+        pytest.skip("jq not installed")
+    data = {
+        "pull_requests": [
+            {"number": 330, "state": "closed"},
+            {"number": 333, "state": "open"},
+            {"number": 307, "state": "open"},
+        ]
+    }
+    out = subprocess.run(
+        [jq, "-c", github.STACK_OPEN_PRS_JQ],
+        input=json.dumps(data),
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    assert json.loads(out) == [333, 307]

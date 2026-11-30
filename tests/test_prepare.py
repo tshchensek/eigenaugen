@@ -2,6 +2,7 @@
 
 import json
 import subprocess
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -152,10 +153,15 @@ def test_prepare_clones_diffs_and_writes_context(world):
 def test_explicit_stack_keeps_the_reviewed_pins(world):
     _, pr1 = world
     request = prepare.Request(stack=[PullTarget("1"), PullTarget("2")], discover=False)
-    found, pulls = prepare.gather(pr1, request, lambda line: None)
-    assert found[0].source == StackSource.EXPLICIT
-    assert pulls["o/r#1"][0] is pr1
-    assert [role for _, role in pulls.values()] == [Role.REVIEWED, Role.STACK]
+    gathered = prepare.gather(pr1, request, lambda line: None)
+    assert gathered.stack.source == StackSource.EXPLICIT
+    assert gathered.pulls["o/r#1"][0] is pr1
+    assert [role for _, role in gathered.pulls.values()] == [
+        Role.REVIEWED,
+        Role.STACK,
+    ]
+    # Neither a GitHub stack nor related PRs: TARGET alone is reviewed.
+    assert gathered.reviews == ("o/r#1",)
 
 
 def test_related_must_not_be_the_reviewed_pr(world):
@@ -163,6 +169,132 @@ def test_related_must_not_be_the_reviewed_pr(world):
     request = prepare.Request(related=[PullTarget("1")], discover=False)
     with pytest.raises(EigenaugenError, match="names the reviewed PR"):
         prepare.gather(pr1, request, lambda line: None)
+
+
+def roles_of(prepared: prepare.Prepared) -> dict[str, Role]:
+    context = ReviewContext.load(prepared.context_file)
+    return {key: pull.role for key, pull in context.pulls.items()}
+
+
+def test_each_pr_of_a_run_gets_its_own_context(world):
+    ws, pr1 = world
+    request = prepare.Request(related=[PullTarget("5", "x/y")])
+    gathered = prepare.gather(pr1, request, lambda line: None)
+    # Related PRs make the run review TARGET's stack and each related PR.
+    assert gathered.reviews == ("o/r#1", "o/r#2", "x/y#5")
+    materials = prepare.materialize(gathered, ws, lambda line: None)
+    first, second, related = (
+        prepare.for_review(materials, key, ws, number)
+        for number, key in enumerate(gathered.reviews)
+    )
+    assert roles_of(first) == {
+        "o/r#1": Role.REVIEWED,
+        "o/r#2": Role.STACK,
+        "x/y#5": Role.RELATED,
+    }
+    # o/r#2 sees the stack from its own position.
+    assert roles_of(second) == {
+        "o/r#2": Role.REVIEWED,
+        "o/r#1": Role.STACK,
+        "x/y#5": Role.RELATED,
+    }
+    stack = ReviewContext.load(second.context_file).stacks[0]
+    assert stack.anchor == "o/r#2"
+    assert [(e.key, e.relation) for e in stack.entries] == [
+        ("o/r#1", "below"),
+        ("o/r#2", "this"),
+    ]
+    assert [f.path for f in second.plan.files] == ["app.py"]
+    # The related PR is reviewed as TARGET would be; TARGET is related to it.
+    assert roles_of(related) == {
+        "x/y#5": Role.REVIEWED,
+        "o/r#1": Role.RELATED,
+        "o/r#2": Role.RELATED_STACK,
+    }
+    related_context = ReviewContext.load(related.context_file)
+    assert [s.anchor for s in related_context.stacks] == ["o/r#1"]
+    assert related.checkout == ws.repo_clone("github.com", "x", "y")
+    assert (related.checkout / "client.py").read_text() == "call(2)\n"
+    # One context and one coverage file per review.
+    files = {
+        (p.context_file, p.context.coverage_file) for p in (first, second, related)
+    }
+    assert len({f for pair in files for f in pair}) == 6
+    _file_pages.cache_clear()
+    tools = GitHubTools(related_context)
+    assert tools.get_file({"path": "client.py"}).endswith("call(2)\n")
+
+
+def test_reviews_check_out_their_own_heads(world):
+    ws, pr1 = world
+    request = prepare.Request(related=[PullTarget("2")])
+    gathered = prepare.gather(pr1, request, lambda line: None)
+    materials = prepare.materialize(gathered, ws, lambda line: None)
+    second = prepare.for_review(materials, "o/r#2", ws, 1)
+    assert second.checkout == ws.checkout
+    assert (ws.checkout / "app.py").read_text() == "x = 3\n"
+    first = prepare.for_review(materials, "o/r#1", ws, 0)
+    assert (first.checkout / "app.py").read_text() == "x = 2\n"
+
+
+def test_a_related_pr_in_the_stack_is_reviewed_once(world):
+    _, pr1 = world
+    request = prepare.Request(related=[PullTarget("2")], discover=True)
+    gathered = prepare.gather(pr1, request, lambda line: None)
+    assert gathered.reviews == ("o/r#1", "o/r#2")
+    assert gathered.pulls["o/r#2"][1] == Role.STACK
+
+
+def github_stack(world, monkeypatch) -> Stack:
+    """o/r#1 and #2 as a GitHub stack, found by discovery."""
+    _, pr1 = world
+    pr2 = prepare.github.resolve(PullTarget("2", "github.com/o/r"))
+    stack = Stack(
+        StackSource.GITHUB,
+        pr1.pr.key,
+        577,
+        (StackMember(pr1, 1, Relation.THIS), StackMember(pr2, 2, Relation.ABOVE)),
+    )
+    monkeypatch.setattr(
+        prepare.stacks,
+        "discover",
+        lambda pull: stack if pull.pr.key == "o/r#1" else None,
+    )
+    return stack
+
+
+def test_a_github_stack_is_reviewed_whole(world, monkeypatch):
+    _, pr1 = world
+    github_stack(world, monkeypatch)
+    gathered = prepare.gather(pr1, prepare.Request(), lambda line: None)
+    assert gathered.reviews == ("o/r#1", "o/r#2")
+    target_only = prepare.Request(target_only=True)
+    assert prepare.gather(pr1, target_only, lambda line: None).reviews == ("o/r#1",)
+    # A branch chain alone keeps the review to TARGET.
+    gathered = prepare.gather(
+        pr1,
+        prepare.Request(stack=[PullTarget("1"), PullTarget("2")]),
+        lambda line: None,
+    )
+    assert gathered.reviews == ("o/r#1",)
+
+
+def test_a_known_stack_replaces_discovery(world, monkeypatch):
+    _, pr1 = world
+    stack = github_stack(world, monkeypatch)
+    monkeypatch.setattr(prepare.stacks, "discover", pytest.fail)
+    # Naming the stack URL's bottom PR with --related is no error.
+    request = prepare.Request(
+        known_stack=stack, related=[PullTarget("1")], discover=False
+    )
+    gathered = prepare.gather(pr1, request, lambda line: None)
+    assert gathered.stack is stack and gathered.related == ()
+    assert gathered.reviews == ("o/r#1", "o/r#2")
+    lone = replace(stack, members=stack.members[:1])
+    alone = prepare.gather(
+        pr1, prepare.Request(known_stack=lone, discover=False), lambda line: None
+    )
+    assert (alone.stack, alone.reviews) == (None, ("o/r#1",))
 
 
 def test_prepare_local_reads_commits_only(tmp_path, monkeypatch):

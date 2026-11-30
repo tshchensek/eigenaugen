@@ -75,7 +75,7 @@ def make_prepared(ws: Workspace, diff: str, others: int = 0) -> Prepared:
     context = ReviewContext(KEY, pulls, stacks, str(ws.data / "coverage.json"))
     context_file = ws.data / "context.json"
     context.save(context_file)
-    return Prepared(context, context_file, DiffPlan.build(diff, {}), ())
+    return Prepared(context, context_file, DiffPlan.build(diff, {}), (), ws.checkout)
 
 
 @pytest.fixture
@@ -130,7 +130,7 @@ def test_section_ignores_headings_in_code_blocks():
 
 
 def test_build_prompt_fills_every_field(ws, prepared):
-    text = reviewer.build_prompt(prepared, ws, Destination.GITHUB, "cli")
+    text = reviewer.build_prompt(prepared, Destination.GITHUB, "cli")
     assert "$" not in text
     pull = prepared.context.reviewed_pull
     for value in (
@@ -158,13 +158,14 @@ def make_local_prepared(ws: Workspace, diff: str) -> Prepared:
         head_ref="topic",
     )
     context = ReviewContext("local", {"local": pull}, (), "cov.json")
-    return Prepared(context, ws.data / "context.json", DiffPlan.build(diff, {}), ())
+    plan = DiffPlan.build(diff, {})
+    return Prepared(context, ws.data / "context.json", plan, (), ws.checkout)
 
 
 def test_build_prompt_for_a_local_change(ws):
     prepared = make_local_prepared(ws, section("a.py", 2))
     pull = prepared.context.reviewed_pull
-    text = reviewer.build_prompt(prepared, ws, Destination.STDOUT, "cli")
+    text = reviewer.build_prompt(prepared, Destination.STDOUT, "cli")
     assert "$" not in text
     assert text.startswith("Review the local change `local`:")
     for value in (pull.base_sha, pull.merge_base_sha, pull.head_sha, "`stdout`"):
@@ -178,17 +179,15 @@ def test_local_review_farms_out_work_like_a_pr_review(ws, prepared):
     """--model and --effort set the main reviewer only: a local review gets
     the same subagents, tools, and environment as a PR review, so the
     reviewer still picks each subagent's model and effort."""
-    pr_options = reviewer.build_options(prepared.context_file, ws, "opus", "xhigh")
+    pr_options = reviewer.build_options(prepared, ws, "opus", "xhigh")
     local_prepared = make_local_prepared(ws, section("a.py", 2))
-    local_options = reviewer.build_options(
-        local_prepared.context_file, ws, "opus", "xhigh"
-    )
+    local_options = reviewer.build_options(local_prepared, ws, "opus", "xhigh")
     assert local_options == pr_options
     assert "Agent" in local_options.tools
     assert set(local_options.agents) == set(prompt_loader.agents())
     assert all(agent.model is None for agent in local_options.agents.values())
     assert local_options.env["CLAUDE_CODE_SUBAGENT_MODEL"] is None
-    text = reviewer.build_prompt(local_prepared, ws, Destination.STDOUT, "cli")
+    text = reviewer.build_prompt(local_prepared, Destination.STDOUT, "cli")
     for model in ("haiku", "sonnet", "opus"):
         assert model not in text
 
@@ -204,7 +203,7 @@ def test_context_table_lists_stack_positions(ws):
 
 
 def test_build_options_sandbox(ws, prepared):
-    options = reviewer.build_options(prepared.context_file, ws, "opus", "xhigh")
+    options = reviewer.build_options(prepared, ws, "opus", "xhigh")
     assert (options.model, options.effort) == ("opus", "xhigh")
     assert options.cwd == ws.session and options.add_dirs == [ws.checkout]
     assert "Bash" not in options.tools and "WebFetch" not in options.tools
