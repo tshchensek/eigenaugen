@@ -8,6 +8,18 @@ Each version has one section, headed `## X.Y.Z - YYYY-MM-DD`, with
 Changed, Deprecated, Removed, Fixed, Security). Its body becomes the
 notes of GitHub Release `vX.Y.Z`.
 
+## 0.4.0 - 2026-12-29
+### Added
+- Each review is also saved as a JSON file:
+  `~/.local/eigenaugen/REPO/review-NUMBER/` for `review`,
+  `~/.local/eigenaugen/REPO/review-local/` for `review-local`. It holds
+  the verdict, the findings (severity, locations, reproduction steps,
+  suggested fix), the questions, run figures, and the report as printed.
+  Stdout is unchanged. A review that cannot be saved exits `1`; `--post`
+  still posts it.
+- Findings in the report have a `Reproduction` bullet: numbered steps to
+  see the failure, left out when nothing runs.
+
 ## 0.3.0 - 2026-11-29
 ### Added
 - `eigenaugen review https://github.com/OWNER/REPO/stack/NUMBER`: reviews

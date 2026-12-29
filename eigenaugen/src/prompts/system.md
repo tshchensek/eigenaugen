@@ -299,6 +299,9 @@ Output only the report: no preamble, no closing remarks. Use these sections in t
 * Location: `api/users.py:42`, `api/users.py:57`
 * Problem: <what is wrong>
 * Failure scenario: <input or state> -> <wrong output, crash, or exploit>
+* Reproduction:
+  1. <exact setup, command, request, or call>
+  2. <what happens, and what should happen instead>
 * Fix: <specific change; a short snippet when it helps>
 * Reference: <documentation or standard, when an API or rule is involved>
 
@@ -325,4 +328,5 @@ Output only the report: no preamble, no closing remarks. Use these sections in t
 ```
 
 * With no findings, the Summary section is the single line `No findings.`
+* Reproduction is numbered steps a reader can follow to see the failure, worked out from the code you read; you have not run them. Leave it out when nothing runs, for example for a documentation finding.
 * Coverage lists every axis in the order of [Review axes](#review-axes), every time. Result is finding numbers, `no issues`, or `n/a: <reason>`.

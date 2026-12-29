@@ -1,10 +1,11 @@
+import json
 from pathlib import Path
 
 import pytest
 
-from eigenaugen.src import cli, prompt_loader
+from eigenaugen.src import cli, prompt_loader, review_file
 from eigenaugen.src.constants import VERSION_FILE, ExitCode
-from eigenaugen.src.context import ContextPull, ReviewContext, Role
+from eigenaugen.src.context import ContextPull, ReviewContext, Role, Source
 from eigenaugen.src.diffplan import DiffPlan
 from eigenaugen.src.errors import CommandError, EigenaugenError
 from eigenaugen.src.github import PullRequest, PullTarget, Resolved, StackTarget
@@ -15,6 +16,13 @@ from eigenaugen.src.reviewer import Review, RunStats
 from eigenaugen.src.stacks import Relation, Stack, StackMember, StackSource
 
 PR = PullRequest.from_url("https://github.com/o/r/pull/1", "a" * 40, "b" * 40)
+
+
+@pytest.fixture(autouse=True)
+def reviews_dir(tmp_path, monkeypatch) -> Path:
+    """Where reviews are saved: never the real home directory."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    return tmp_path / review_file.REVIEWS_DIR
 
 
 def test_review_defaults_are_opus_xhigh():
@@ -167,6 +175,7 @@ def context_pull(key: str, changed_files: int = 1) -> ContextPull:
         deletions=0,
         repo_dir="src",
         diff_file="d",
+        source=Source.GITHUB if number else Source.LOCAL,
     )
 
 
@@ -189,7 +198,7 @@ def fake_reviews(monkeypatch, unread_by_key, empty=(), failing=()):
     monkeypatch.setattr(cli.prepare, "gather", lambda *a, **kw: gathered)
     monkeypatch.setattr(cli.prepare, "materialize", lambda *a, **kw: materials)
     monkeypatch.setattr(cli.prepare, "for_review", for_review)
-    local_context = ReviewContext(keys[0], {}, (), "c")
+    local_context = ReviewContext(keys[0], pulls, (), "c")
     local_prepared = Prepared(local_context, Path("c"), PLAN, (), Path("src"))
     monkeypatch.setattr(cli.prepare, "prepare_local", lambda *a, **kw: local_prepared)
     monkeypatch.setattr(cli.report, "context_line", lambda context: None)
@@ -235,6 +244,51 @@ def test_complete_review_is_posted(monkeypatch, no_preflight, capsys):
     assert "--resume s" in out
     # A lone review's report has no title.
     assert out.startswith("## Verdict\nok")
+
+
+def saved_reviews(folder: Path) -> list[dict]:
+    return [json.loads(path.read_text()) for path in sorted(folder.iterdir())]
+
+
+def test_each_review_is_saved(monkeypatch, no_preflight, reviews_dir, capsys):
+    fake_reviews(monkeypatch, {"o/r#1": {}, "o/r#2": {}, "x/y#2": {}})
+    assert cli.main(["review", "1"]) == ExitCode.OK
+    captured = capsys.readouterr()
+    for folder, key in (
+        ("r/review-1", "o/r#1"),
+        ("r/review-2", "o/r#2"),
+        ("y/review-2", "x/y#2"),
+    ):
+        (saved,) = saved_reviews(reviews_dir / folder)
+        assert (saved["change"]["key"], saved["is_complete"]) == (key, True)
+        # The report as printed, without the title a run of several adds.
+        assert saved["report"].startswith(f"## Verdict\nok {key}\n\n---\n")
+        assert saved["report"] in captured.out
+        assert f"saved review: {reviews_dir / folder}/" in captured.err
+    # The fake report is not in the format; the file and the log say so.
+    assert saved["parse_problems"] == ["no verdict"]
+    assert "report not in the expected format: no verdict" in captured.err
+
+
+def test_unread_review_is_saved_as_incomplete(monkeypatch, no_preflight, reviews_dir):
+    fake_review(monkeypatch, {1: [1]})
+    assert cli.main(["review", "1"]) == ExitCode.ERROR
+    (saved,) = saved_reviews(reviews_dir / "r" / "review-1")
+    assert (saved["is_complete"], saved["unread_pages"]) == (False, {"1": [1]})
+
+
+def test_a_review_that_cannot_be_saved_is_still_posted(
+    monkeypatch, no_preflight, reviews_dir, capsys
+):
+    fake_review(monkeypatch, {})
+    posted = capture_posts(monkeypatch)
+    reviews_dir.parent.mkdir()
+    reviews_dir.write_text("a file, not a directory")
+    assert cli.main(["review", "1", "--post"]) == ExitCode.ERROR
+    assert len(posted) == 1
+    captured = capsys.readouterr()
+    assert captured.out.startswith("## Verdict\nok")
+    assert "[ERROR] review not saved: " in captured.err
 
 
 def test_errors_exit_nonzero_without_traceback(monkeypatch, no_preflight, capsys):
@@ -434,6 +488,7 @@ def test_review_local_help_lists_every_axis(capsys):
 
 def local_change(files: int, warnings: tuple[str, ...] = ()) -> LocalChange:
     return LocalChange(
+        repo_name="r",
         git_dir=Path(".git"),
         base_ref="main",
         base_sha="a" * 40,
@@ -462,7 +517,9 @@ def test_empty_local_change_skips_review(monkeypatch, local_preflight, capsys):
     assert "nothing to review" in capsys.readouterr().err
 
 
-def test_review_local_prints_the_report(monkeypatch, local_preflight, capsys):
+def test_review_local_prints_and_saves_the_report(
+    monkeypatch, local_preflight, reviews_dir, capsys
+):
     change = local_change(1, ("uncommitted changes to 1 file are not reviewed",))
     resolved = []
     monkeypatch.setattr(
@@ -483,6 +540,9 @@ def test_review_local_prints_the_report(monkeypatch, local_preflight, capsys):
     )
     assert "[WARN]  uncommitted changes to 1 file are not reviewed" in captured.err
     assert "local diff: 1 files" in captured.err
+    (saved,) = saved_reviews(reviews_dir / "r" / "review-local")
+    assert saved["report"] == captured.out
+    assert (saved["change"]["source"], saved["change"]["url"]) == ("local", None)
 
 
 def test_unread_local_diff_fails(monkeypatch, local_preflight, capsys):

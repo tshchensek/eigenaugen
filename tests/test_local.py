@@ -66,6 +66,7 @@ def test_resolve_defaults_to_the_trunk(user):
         1,
     )
     assert change.git_dir == user / ".git"
+    assert change.repo_name == "remote"
     assert change.warnings == ()
 
 
@@ -89,6 +90,25 @@ def test_trunk_lookup_order(user, tmp_path):
     git(alone, "branch", "--quiet", "-m", "trunk")
     with pytest.raises(EigenaugenError, match="cannot find the trunk.*pass --base"):
         local.trunk(GitRepo(alone))
+
+
+def test_repo_name(user, tmp_path, monkeypatch):
+    # Every worktree of the repository gives the same name.
+    git(user, "worktree", "add", "--quiet", "--detach", str(tmp_path / "other"))
+    monkeypatch.chdir(tmp_path / "other")
+    for url, name in (
+        ("git@github.com:o/app.git", "app"),
+        ("git@host:app.git", "app"),
+        ("https://github.com/o/app", "app"),
+        ("ssh://git@host:22/o/app.git/", "app"),
+        # No usable name: the directory's.
+        ("/srv/app/.git", "user"),
+        ("..", "user"),
+    ):
+        git(user, "remote", "set-url", "origin", url)
+        assert local._repo_name(GitRepo(Path.cwd()), user / ".git") == name
+    git(user, "remote", "remove", "origin")
+    assert local.resolve("HEAD~1").repo_name == "user"
 
 
 def test_base_and_head_are_any_commits(user):

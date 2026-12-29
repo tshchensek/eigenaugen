@@ -8,6 +8,7 @@
 * [Usage](#usage)
   - [Review a pull request](#review-a-pull-request)
   - [Review a local change](#review-a-local-change)
+  - [Review files](#review-files)
   - [Review axes](#review-axes)
   - [Large diffs](#large-diffs)
   - [Stacks and related PRs](#stacks-and-related-prs)
@@ -109,7 +110,7 @@ eigenaugen review https://github.com/OWNER/REPO/pull/123/changes
 eigenaugen review OWNER/REPO 123
 
 eigenaugen review 123 --post          # also post it to the PR
-eigenaugen review 123 > review.md     # report on stdout, progress on stderr
+eigenaugen review 123 > review.md     # report on stdout, progress on stderr; also saved as JSON
 eigenaugen review -h                  # help
 eigenaugen --version                  # installed version
 
@@ -144,8 +145,11 @@ eigenaugen review 122 --target-only             # this PR alone, the rest as con
 
 * Needs `claude` logged in with a claude.ai account; API keys in the
   environment are ignored. Needs `gh` authenticated.
+* Every review is also saved as JSON ([Review files](#review-files)).
 * Exit codes: `0` report printed (or nothing to review), `1` error or
   diff not fully read (report printed, never posted), `130` interrupted.
+  A review that could not be saved also exits `1`; it is printed and
+  posted all the same.
   With several reviews, `1` if any of them failed or left its diff
   unread; the reviews after it still run.
 
@@ -191,6 +195,52 @@ eigenaugen review-local -h                      # help
   subagents and picks each one's model and effort, the cheapest that
   does the job.
 * Exit codes: as `review`.
+
+### Review files
+Every finished review is saved as one JSON file. Stdout does not change.
+
+| Command | File |
+|---------|------|
+| `review` | `~/.local/eigenaugen/REPO/review-NUMBER/YYYYMMDD-HHMMSSZ-SHA-EPOCH.json` |
+| `review-local` | `~/.local/eigenaugen/REPO/review-local/YYYYMMDD-HHMMSSZ-SHA-EPOCH.json` |
+
+* `REPO`: the repository's name without its owner. For `review-local`,
+  the name in the `origin` URL, else the clone's directory name.
+* `YYYYMMDD-HHMMSSZ` and `EPOCH`: when the review finished, in UTC and in
+  seconds since 1970. Names sort by time.
+* `SHA`: the reviewed head commit, in full.
+* A whole-stack run saves one file per PR. A review that left diff pages
+  unread is saved with `is_complete` `false`; a failed one is not saved.
+* The path is logged to stderr: `saved review: PATH`.
+* Only you can open `~/.local/eigenaugen` (mode `700`): reviews quote
+  code. eigenaugen never deletes these files.
+
+| Key | Holds |
+|-----|-------|
+| `format_version` | `1`; raised when a key is removed, renamed, or changes meaning |
+| `eigenaugen_version`, `finished_at` | version that wrote the file; UTC time |
+| `change` | `source` (`github`, `local`), `key`, `url`, base, merge base, and head SHAs, files and lines changed |
+| `verdict`, `verdict_reason`, `change_summary` | `REQUEST CHANGES`, `COMMENT`, or `APPROVE`; why; what the change does |
+| `findings` | per finding: `number`, `title`, `severity`, `axis`, `locations`, `problem`, `failure_scenario`, `reproduction_steps`, `suggested_fix`, `reference` |
+| `questions` | the reviewer's open questions |
+| `is_complete`, `unread_pages` | whether the whole diff was read; review chunk -> unread pages |
+| `parse_problems` | what could not be read from the report; empty when all was |
+| `run` | effort, model, cost, time, turns, subagents, session ID, as in the footer |
+| `report` | the report as printed, markdown, with its footer |
+
+* The reviewer writes markdown; eigenaugen reads the fields from it. When
+  a report departs from its format, `parse_problems` and a warning say
+  where, and `report` still has the full text.
+* `reproduction_steps` come from reading the code; the reviewer cannot run
+  anything. The list is empty when nothing runs, for example for a
+  documentation finding.
+
+```sh
+# newest review of PR 123 of REPO: its blockers and majors
+ls ~/.local/eigenaugen/REPO/review-123/*.json | tail -n 1 | xargs jq '
+  .findings[] | select(.severity == "blocker" or .severity == "major")
+  | {title, locations, reproduction_steps, suggested_fix}'
+```
 
 ### Review axes
 Defined, each with its checklist, only in
@@ -279,8 +329,9 @@ One run reviews every PR of TARGET's stack, and every related PR, when:
    `code-tracer`, `diff-reviewer`, `cross-checker`.
 7. The CLI checks that every review page of the diff was read and
    resumes the session if not ([Large diffs](#large-diffs)).
-8. The report goes to stdout; with `--post`, also to the PR. It ends
-   with a footer:
+8. The report goes to stdout and into a JSON file
+   ([Review files](#review-files)); with `--post`, also to the PR. It
+   ends with a footer:
 
    ```text
    Reviewed commit `a9d9d84ee3e8` with eigenaugen 0.1.0, effort `xhigh`
@@ -371,6 +422,10 @@ characters.
 | `eigenaugen/src/coverage.py`   | record of served pages; unread pages                 |
 | `eigenaugen/src/context.py`    | review context file shared with the MCP server       |
 | `eigenaugen/src/reviewer.py`   | agent options, sandbox, progress, result checks, resumption |
+| `eigenaugen/src/report_parser.py` | reads verdict, findings, questions from a report  |
+| `eigenaugen/src/review_file.py` | the JSON file of a review: path, content            |
+| `eigenaugen/src/markdown.py`   | sections and code blocks of a markdown text          |
+| `eigenaugen/src/files.py`      | atomic file writes                                   |
 | `eigenaugen/src/agent_sdk/`    | SDK-style client for the `claude` CLI                |
 | `eigenaugen/src/mcp_server/`   | stdio MCP server with pinned tools for the review's PRs |
 | `eigenaugen/src/github.py`     | `gh` wrappers: targets, resolve, compare, GraphQL, post |

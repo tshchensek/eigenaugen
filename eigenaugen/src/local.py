@@ -6,6 +6,7 @@ written to the repository.
 git reference: https://git-scm.com/docs
 """
 
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -13,7 +14,12 @@ from typing import Any
 from eigenaugen.src import github
 from eigenaugen.src.context import ContextPull
 from eigenaugen.src.errors import CommandError, EigenaugenError
-from eigenaugen.src.gitrepo import REMOTE, DiffStat, GitRepo
+from eigenaugen.src.gitrepo import (
+    FORBIDDEN_PATH_SEGMENTS,
+    REMOTE,
+    DiffStat,
+    GitRepo,
+)
 from eigenaugen.src.text import plural
 
 # How tools, prompts, and reports name the local change, e.g. `local diff`.
@@ -40,6 +46,10 @@ TRUNK_REF_PREFIXES = (
 TRUNK_NAMES = ("main", "master")
 # The upstream branch of a local branch REV, e.g. `main@{upstream}`.
 UPSTREAM_SUFFIX = "@{upstream}"
+# What precedes the repository's name in a remote URL: a slash, or the colon
+# of `git@host:repo.git`. https://git-scm.com/docs/git-clone#_git_urls
+URL_SEPARATOR_RE = re.compile(r"[/:]")
+GIT_SUFFIX = ".git"
 # Commits listed by metadata(); gh lists at most 100 files of a PR.
 MAX_COMMITS = 100
 
@@ -48,6 +58,8 @@ MAX_COMMITS = 100
 class LocalChange:
     """The commits under review, pinned like a PR."""
 
+    # As REMOTE names the repository, else its directory's name.
+    repo_name: str
     # Git directory shared by all worktrees: the clone source.
     git_dir: Path
     # BASE_OPTION as given, or the trunk.
@@ -80,6 +92,21 @@ def _repository() -> tuple[GitRepo, Path]:
         ) from None
     top, git_dir = out.splitlines()
     return GitRepo(Path(top)), Path(git_dir)
+
+
+def _repo_name(repo: GitRepo, git_dir: Path) -> str:
+    """The last part of REMOTE's URL, so that local reviews and PR reviews
+    of a repository agree on its name; without one, the directory's name,
+    the same in every worktree."""
+    try:
+        url = repo.git("remote", "get-url", REMOTE).strip().rstrip("/")
+        name = URL_SEPARATOR_RE.split(url)[-1].removesuffix(GIT_SUFFIX)
+    except CommandError:
+        name = ""
+    if name not in FORBIDDEN_PATH_SEGMENTS:
+        return name
+    holder = git_dir.parent if git_dir.name == GIT_SUFFIX else git_dir
+    return holder.name.removesuffix(GIT_SUFFIX)
 
 
 def _has_commit(repo: GitRepo, rev: str) -> bool:
@@ -191,6 +218,7 @@ def resolve(base: str | None, head: str = HEAD) -> LocalChange:
     if head == HEAD:
         notes.append(_uncommitted_note(repo))
     return LocalChange(
+        repo_name=_repo_name(repo, git_dir),
         git_dir=git_dir,
         base_ref=base_ref,
         base_sha=base_sha,
