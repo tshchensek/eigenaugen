@@ -118,7 +118,37 @@ def test_departures_from_the_format_are_named(old, new, problem):
     assert any(found.startswith(problem) for found in parsed.problems)
 
 
+def test_steps_and_fixes_may_begin_with_a_code_block():
+    text = REPORT.replace("  1. Start the server:\n     ```sh", "  1. ```sh")
+    text = text.replace("* Fix: delete the line.", "* Fix: ```sh\n  rm x\n  ```")
+    parsed = report_parser.parse(text)
+    assert parsed.problems == ()
+    first, second = parsed.findings
+    assert first.reproduction_steps[0].startswith("```sh\n1. not a step\n")
+    assert len(first.reproduction_steps) == 2
+    assert second.suggested_fix == "```sh\nrm x\n```"
+    assert len(parsed.questions) == 2
+
+
+def test_repeated_bullets_and_sections_are_all_kept():
+    text = REPORT.replace(
+        "* Fix: delete the line.",
+        "* Fix: delete the line.\n* Reference: A\n* Reference: B",
+    )
+    parsed = report_parser.parse(f"{text}\n## Questions\n1. Why?\n")
+    assert parsed.findings[1].reference == "A\nB"
+    assert parsed.questions[-2:] == ("Who calls it?", "Why?")
+
+
+def test_symbols_are_no_locations():
+    assert report_parser._locations(
+        "`src/coverage.py:48` (`Coverage.save`, `os.replace`), `:54`"
+    ) == ("src/coverage.py:48", "src/coverage.py:54")
+
+
 def test_locations_without_lines():
+    assert report_parser._locations("`a.py`, `:3`") == ("a.py:3",)
+    assert report_parser._locations("`README.md`") == ("README.md",)
     assert report_parser._locations("`Makefile`, everywhere") == (
         "`Makefile`, everywhere",
     )

@@ -1,3 +1,4 @@
+import io
 import json
 from pathlib import Path
 
@@ -275,6 +276,35 @@ def test_unread_review_is_saved_as_incomplete(monkeypatch, no_preflight, reviews
     assert cli.main(["review", "1"]) == ExitCode.ERROR
     (saved,) = saved_reviews(reviews_dir / "r" / "review-1")
     assert (saved["is_complete"], saved["unread_pages"]) == (False, {"1": [1]})
+
+
+class ClosedPipe(io.StringIO):
+    """stdout after the reader, e.g. a pager, has quit."""
+
+    def write(self, text):
+        raise BrokenPipeError
+
+
+def test_a_review_that_cannot_be_printed_is_still_saved(
+    monkeypatch, no_preflight, reviews_dir
+):
+    fake_review(monkeypatch, {})
+    monkeypatch.setattr("sys.stdout", ClosedPipe())
+    with pytest.raises(BrokenPipeError):
+        cli.main(["review", "1"])
+    (saved,) = saved_reviews(reviews_dir / "r" / "review-1")
+    assert saved["report"].startswith("## Verdict\nok")
+
+
+def test_a_local_review_that_cannot_be_printed_is_still_saved(
+    monkeypatch, local_preflight, reviews_dir
+):
+    monkeypatch.setattr(cli.local, "resolve", lambda base, head: local_change(1))
+    fake_review(monkeypatch, {}, key="local")
+    monkeypatch.setattr("sys.stdout", ClosedPipe())
+    with pytest.raises(BrokenPipeError):
+        cli.main(["review-local"])
+    assert len(saved_reviews(reviews_dir / "r" / "review-local")) == 1
 
 
 def test_a_review_that_cannot_be_saved_is_still_posted(

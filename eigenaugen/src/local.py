@@ -78,6 +78,15 @@ class LocalChange:
     # For the user: what the diff leaves out or takes in unexpectedly.
     warnings: tuple[str, ...]
 
+    @property
+    def clone_dir(self) -> Path:
+        """The clone all worktrees belong to; a bare repository itself."""
+        return _clone_dir(self.git_dir)
+
+
+def _clone_dir(git_dir: Path) -> Path:
+    return git_dir.parent if git_dir.name == GIT_SUFFIX else git_dir
+
 
 def _repository() -> tuple[GitRepo, Path]:
     """The work tree around the current directory, and its common git
@@ -105,8 +114,7 @@ def _repo_name(repo: GitRepo, git_dir: Path) -> str:
         name = ""
     if name not in FORBIDDEN_PATH_SEGMENTS:
         return name
-    holder = git_dir.parent if git_dir.name == GIT_SUFFIX else git_dir
-    return holder.name.removesuffix(GIT_SUFFIX)
+    return _clone_dir(git_dir).name.removesuffix(GIT_SUFFIX)
 
 
 def _has_commit(repo: GitRepo, rev: str) -> bool:

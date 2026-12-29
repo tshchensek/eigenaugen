@@ -6,6 +6,7 @@ and lists in `problems` whatever it could not read.
 """
 
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass
 from enum import StrEnum
 from textwrap import dedent
@@ -76,8 +77,10 @@ LINE_RANGE = r"[0-9]+(?:-[0-9]+)?"
 LOCATION_RE = re.compile(
     rf"(?P<path>[^:]*):(?P<lines>{LINE_RANGE}(?:,\s*{LINE_RANGE})*){BASE_MARK_RE}"
 )
-# A file without a line: holds a slash or ends in an extension.
-PATH_RE = re.compile(r"[^\s:]*/[^\s:]*|[^\s:]*\.[A-Za-z][A-Za-z0-9]*")
+PATH_SEPARATOR = "/"
+# A file without a line: holds a slash or ends in an extension. Without a
+# slash it may be a symbol instead, e.g. `Coverage.save`.
+PATH_RE = re.compile(rf"[^\s:]*{PATH_SEPARATOR}[^\s:]*|[^\s:]*\.[A-Za-z][A-Za-z0-9]*")
 
 
 @dataclass(frozen=True)
@@ -115,6 +118,15 @@ def _join(first: str, rest: list[str]) -> str:
     return NEWLINE.join([first, dedent(NEWLINE.join(rest))]).strip()
 
 
+def _merge[Key](pairs: Iterable[tuple[Key, str]]) -> dict[Key, str]:
+    """PAIRS as a dict. A repeated key keeps all its texts, one below the
+    other."""
+    merged: dict[Key, str] = {}
+    for key, text in pairs:
+        merged[key] = NEWLINE.join([merged[key], text]) if key in merged else text
+    return merged
+
+
 def _items(text: str) -> tuple[str, ...]:
     """The items of a markdown list; other text ahead of them comes first."""
     items: list[tuple[str, list[str]]] = [("", [])]
@@ -140,18 +152,21 @@ def _fields(body: str) -> dict[Label, str]:
             bullets.append((labels, match["value"], []))
         elif bullets:
             bullets[-1][2].append(line)
-    return {
-        label: text
+    return _merge(
+        (label, text)
         for labels, value, rest in bullets
         if (text := _join(value, rest))
         for label in labels
-    }
+    )
 
 
 def _locations(text: str) -> tuple[str, ...]:
     """The files and lines TEXT names in code spans, in full: in
-    "`a.py:1`, `:7`" the second is `a.py:7`. TEXT itself if it names none."""
+    "`a.py:1`, `:7`" the second is `a.py:7`. A name with neither line nor
+    slash may be a symbol: it counts only when TEXT names nothing better.
+    TEXT itself if it names no file at all."""
     found: list[str] = []
+    bare_names: list[str] = []
     path = ""
     for span in CODE_SPAN_RE.finditer(text):
         code = span["code"].strip()
@@ -160,9 +175,11 @@ def _locations(text: str) -> tuple[str, ...]:
             mark = f" {BASE_MARK}" if match["base"] or span["base"] else ""
             found.append(f"{path}:{match['lines']}{mark}")
         elif PATH_RE.fullmatch(code):
-            path = code
-            found.append(code)
-    return tuple(dict.fromkeys(found)) or ((text,) if text else ())
+            is_path = PATH_SEPARATOR in code
+            (found if is_path else bare_names).append(code)
+            path = code if is_path else path or code
+    named = found or bare_names or ([text] if text else [])
+    return tuple(dict.fromkeys(named))
 
 
 def _finding(number: int, title: str, body: str, problems: list[str]) -> Finding:
@@ -205,7 +222,7 @@ def parse(report: str) -> ParsedReport:
     """REPORT, without its footer, as data. Never fails: what cannot be
     read is None or missing, and named in `problems`."""
     problems: list[str] = []
-    parts = dict(sections(report, SECTION_PREFIX))
+    parts = _merge(sections(report, SECTION_PREFIX))
     first, _, rest = parts.get(Section.VERDICT, "").partition(NEWLINE)
     verdict = VERDICT_RE.fullmatch(first.strip())
     if verdict is None:

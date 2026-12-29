@@ -4,7 +4,6 @@ import argparse
 import os
 import time
 from enum import StrEnum
-from pathlib import Path
 
 from eigenaugen.src import (
     coverage,
@@ -36,6 +35,7 @@ from eigenaugen.src.constants import (
 from eigenaugen.src.errors import CommandError, EigenaugenError
 from eigenaugen.src.github import PullTarget, Resolved
 from eigenaugen.src.prepare import Materials, Prepared
+from eigenaugen.src.review_file import Subject
 from eigenaugen.src.reviewer import Review
 from eigenaugen.src.stacks import Stack
 from eigenaugen.src.text import plural
@@ -305,20 +305,20 @@ def _report_parts(
 
 
 def _save(
-    folder: Path,
+    subject: Subject,
     prepared: Prepared,
     outcome: Review,
     effort: str,
     elapsed_s: float,
     text: str,
 ) -> ExitCode:
-    """Save the review, whose printed report is TEXT, as a JSON file in
-    FOLDER. A failure is logged, not raised: --post still has to run."""
-    record = review_file.build(prepared, outcome, effort, elapsed_s, text)
+    """Save the review of SUBJECT, whose printed report is TEXT, as a JSON
+    file. A failure is logged, not raised: --post still has to run."""
+    record = review_file.build(subject, prepared, outcome, effort, elapsed_s, text)
     for problem in record.report.problems:
         log.warn(f"report not in the expected format: {problem}")
     try:
-        path = review_file.save(record, folder)
+        path = review_file.save(record)
     except OSError as exc:
         log.error(f"review not saved: {exc}")
         return ExitCode.ERROR
@@ -375,10 +375,13 @@ def _review_one(
     text = report.compose(*parts)
     title = REPORT_TITLE.format(url=pull.url) if many else ""
     separator = REPORTS_SEPARATOR if many and number else ""
-    # Print first: if saving or posting fails, the report is not lost.
-    print(f"{separator}{title}{text}", end="", flush=True)
-    folder = review_file.pull_folder(pull.pr)
-    code = _save(folder, prepared, outcome, args.effort, elapsed_s, text)
+    subject = review_file.pull_subject(pull.pr)
+    # Print, save, post: whichever fails, the report is not lost. Printing
+    # fails when stdout is a closed pipe or a full disk.
+    try:
+        print(f"{separator}{title}{text}", end="", flush=True)
+    finally:
+        code = _save(subject, prepared, outcome, args.effort, elapsed_s, text)
     if outcome.unread:
         # Never post a review that did not read the whole diff.
         suffix = "; not posted" if args.post else ""
@@ -468,9 +471,11 @@ def review_local(args: argparse.Namespace) -> ExitCode:
     elapsed_s = time.monotonic() - started
     parts = _report_parts(prepared, outcome, change.head_sha, args.effort, elapsed_s)
     text = report.compose(*parts)
-    print(text, end="", flush=True)
-    folder = review_file.local_folder(change.repo_name)
-    code = _save(folder, prepared, outcome, args.effort, elapsed_s, text)
+    subject = review_file.local_subject(change)
+    try:
+        print(text, end="", flush=True)
+    finally:
+        code = _save(subject, prepared, outcome, args.effort, elapsed_s, text)
     if outcome.unread:
         _log_unread(outcome)
         return ExitCode.ERROR

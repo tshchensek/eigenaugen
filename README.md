@@ -206,20 +206,25 @@ Every finished review is saved as one JSON file. Stdout does not change.
 
 * `REPO`: the repository's name without its owner. For `review-local`,
   the name in the `origin` URL, else the clone's directory name.
+  Repositories of the same name share the folder; `change.repository`
+  tells them apart.
 * `YYYYMMDD-HHMMSSZ` and `EPOCH`: when the review finished, in UTC and in
-  seconds since 1970. Names sort by time.
+  seconds since 1970. Names sort by time. No file is ever replaced: if
+  the name is taken, both move to the next free second (`finished_at` in
+  the file does not).
 * `SHA`: the reviewed head commit, in full.
 * A whole-stack run saves one file per PR. A review that left diff pages
   unread is saved with `is_complete` `false`; a failed one is not saved.
-* The path is logged to stderr: `saved review: PATH`.
-* Only you can open `~/.local/eigenaugen` (mode `700`): reviews quote
-  code. eigenaugen never deletes these files.
+* The path is logged to stderr: `saved review: PATH`. The review is saved
+  even if stdout is gone, for example after quitting a pager.
+* Only you can open `~/.local/eigenaugen` (set to mode `700` on every
+  save): reviews quote code. eigenaugen never deletes these files.
 
 | Key | Holds |
 |-----|-------|
 | `format_version` | `1`; raised when a key is removed, renamed, or changes meaning |
 | `eigenaugen_version`, `finished_at` | version that wrote the file; UTC time |
-| `change` | `source` (`github`, `local`), `key`, `url`, base, merge base, and head SHAs, files and lines changed |
+| `change` | `source` (`github`, `local`), `repository` (`HOST/OWNER/REPO`, or the local clone's path), `key`, `url`, base, merge base, and head SHAs, files and lines changed; `base_ref` and `head_ref` for a local change |
 | `verdict`, `verdict_reason`, `change_summary` | `REQUEST CHANGES`, `COMMENT`, or `APPROVE`; why; what the change does |
 | `findings` | per finding: `number`, `title`, `severity`, `axis`, `locations`, `problem`, `failure_scenario`, `reproduction_steps`, `suggested_fix`, `reference` |
 | `questions` | the reviewer's open questions |
@@ -236,10 +241,11 @@ Every finished review is saved as one JSON file. Stdout does not change.
   documentation finding.
 
 ```sh
-# newest review of PR 123 of REPO: its blockers and majors
-ls ~/.local/eigenaugen/REPO/review-123/*.json | tail -n 1 | xargs jq '
-  .findings[] | select(.severity == "blocker" or .severity == "major")
-  | {title, locations, reproduction_steps, suggested_fix}'
+# newest review of PR 123 of OWNER/REPO: its blockers and majors
+jq -s 'map(select(.change.key == "OWNER/REPO#123")) | last
+  | .findings[] | select(.severity == "blocker" or .severity == "major")
+  | {title, locations, reproduction_steps, suggested_fix}' \
+  ~/.local/eigenaugen/REPO/review-123/*.json
 ```
 
 ### Review axes
@@ -425,7 +431,7 @@ characters.
 | `eigenaugen/src/report_parser.py` | reads verdict, findings, questions from a report  |
 | `eigenaugen/src/review_file.py` | the JSON file of a review: path, content            |
 | `eigenaugen/src/markdown.py`   | sections and code blocks of a markdown text          |
-| `eigenaugen/src/files.py`      | atomic file writes                                   |
+| `eigenaugen/src/files.py`      | atomic file writes, new files that replace none      |
 | `eigenaugen/src/agent_sdk/`    | SDK-style client for the `claude` CLI                |
 | `eigenaugen/src/mcp_server/`   | stdio MCP server with pinned tools for the review's PRs |
 | `eigenaugen/src/github.py`     | `gh` wrappers: targets, resolve, compare, GraphQL, post |
