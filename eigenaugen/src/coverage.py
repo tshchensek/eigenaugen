@@ -7,15 +7,14 @@ the MCP server restarting when the session is resumed.
 """
 
 import json
-import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from eigenaugen.src.diffplan import DiffPlan
 from eigenaugen.src.errors import EigenaugenError
+from eigenaugen.src.files import write_atomic
 from eigenaugen.src.text import number_ranges
 
-TMP_SUFFIX = ".tmp"
 CHUNK_PAGES_KEY = "chunk_pages"
 PATH_PAGES_KEY = "path_pages"
 PATH_TOTALS_KEY = "path_totals"
@@ -47,15 +46,12 @@ class Coverage:
         return True
 
     def save(self, path: Path) -> None:
-        """Write atomically: a reader never sees half a file."""
         data = {
             CHUNK_PAGES_KEY: sorted(self.chunk_pages),
             PATH_PAGES_KEY: {p: sorted(n) for p, n in self.path_pages.items()},
             PATH_TOTALS_KEY: self.path_totals,
         }
-        tmp = path.with_name(path.name + TMP_SUFFIX)
-        tmp.write_text(json.dumps(data))
-        os.replace(tmp, path)
+        write_atomic(path, json.dumps(data))
 
     @classmethod
     def load(cls, path: Path) -> "Coverage":

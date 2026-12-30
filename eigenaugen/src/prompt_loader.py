@@ -8,6 +8,7 @@ from string import Template
 from eigenaugen.src.agent_sdk.types import AgentDefinition
 from eigenaugen.src.constants import PROMPTS_DIR
 from eigenaugen.src.errors import EigenaugenError
+from eigenaugen.src.markdown import sections
 
 SYSTEM_PROMPT_PATH = PROMPTS_DIR / "system.md"
 USER_PROMPT_PATH = PROMPTS_DIR / "user.md"
@@ -22,7 +23,6 @@ REQUIRED_KEYS = ("name", "description")
 # Review axis headings in system.md, e.g. "### 11. **Schema compatibility**".
 AXIS_HEADING_RE = re.compile(r"### (?P<number>[0-9]+)\. \*\*(?P<label>[^*]+)\*\*")
 SECTION_PREFIX = "## "
-CODE_FENCE = "```"
 # Subagent prompts embed these system.md sections, so each rule has one
 # definition: placeholder in agents/*.md -> system.md heading.
 SHARED_SECTIONS = {
@@ -55,21 +55,12 @@ def review_axes() -> list[ReviewAxis]:
 def section(heading: str) -> str:
     """The body of system.md's `## HEADING` section, up to the next `## `
     heading outside a code block."""
-    lines = system_prompt().splitlines()
-    title = SECTION_PREFIX + heading
-    if title not in lines:
-        raise EigenaugenError(f"{SYSTEM_PROMPT_PATH}: no section {title!r}")
-    start = lines.index(title) + 1
-    end = len(lines)
-    fenced = False
-    for number in range(start, len(lines)):
-        line = lines[number]
-        if line.startswith(CODE_FENCE):
-            fenced = not fenced
-        elif not fenced and line.startswith(SECTION_PREFIX):
-            end = number
-            break
-    return "\n".join(lines[start:end]).strip()
+    for title, body in sections(system_prompt(), SECTION_PREFIX):
+        if title == heading:
+            return body
+    raise EigenaugenError(
+        f"{SYSTEM_PROMPT_PATH}: no section {SECTION_PREFIX + heading!r}"
+    )
 
 
 def _fill(path: Path, fields: dict[str, str]) -> str:

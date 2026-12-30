@@ -14,6 +14,7 @@ from eigenaugen.src import (
     proc,
     prompt_loader,
     report,
+    review_file,
     reviewer,
     stacks,
 )
@@ -34,6 +35,7 @@ from eigenaugen.src.constants import (
 from eigenaugen.src.errors import CommandError, EigenaugenError
 from eigenaugen.src.github import PullTarget, Resolved
 from eigenaugen.src.prepare import Materials, Prepared
+from eigenaugen.src.review_file import Subject
 from eigenaugen.src.reviewer import Review
 from eigenaugen.src.stacks import Stack
 from eigenaugen.src.text import plural
@@ -42,6 +44,7 @@ from eigenaugen.src.workspace import Workspace, workspace
 PROG = "eigenaugen"
 REVIEW_INTRO = "Review a GitHub pull request along these axes:"
 REVIEW_OUTPUTS = "The report goes to stdout, progress to stderr."
+SAVED_HELP = "Each review is also saved as a JSON file in\n{folder}"
 HELP_INDENT = "  "
 REVIEW_CONTEXT = (
     "Its stack (GitHub stacked PRs, or a chain of base and head branches) is\n"
@@ -110,12 +113,14 @@ def _axes_description(intro: str, *tail: str) -> str:
 
 def review_description() -> str:
     """`review -h` text."""
-    return _axes_description(REVIEW_INTRO, REVIEW_CONTEXT, REVIEW_OUTPUTS)
+    saved = SAVED_HELP.format(folder=review_file.PULL_FOLDER_HELP)
+    return _axes_description(REVIEW_INTRO, REVIEW_CONTEXT, REVIEW_OUTPUTS, saved)
 
 
 def local_description() -> str:
     """`review-local -h` text."""
-    return _axes_description(LOCAL_INTRO, LOCAL_SCOPE, REVIEW_OUTPUTS)
+    saved = SAVED_HELP.format(folder=review_file.LOCAL_FOLDER_HELP)
+    return _axes_description(LOCAL_INTRO, LOCAL_SCOPE, REVIEW_OUTPUTS, saved)
 
 
 def _add_agent_options(parser: argparse.ArgumentParser) -> None:
@@ -290,14 +295,35 @@ def _run_agent(
 
 
 def _report_parts(
-    prepared: Prepared, outcome: Review, head_sha: str, effort: str, started: float
+    prepared: Prepared, outcome: Review, head_sha: str, effort: str, elapsed_s: float
 ) -> tuple:
     """Arguments of report.compose for a finished review."""
-    elapsed_s = time.monotonic() - started
     scope = [report.diff_line(prepared.plan, outcome.unread)]
     if context := report.context_line(prepared.context):
         scope.append(context)
     return (outcome.report, head_sha, effort, outcome.stats, elapsed_s, scope)
+
+
+def _save(
+    subject: Subject,
+    prepared: Prepared,
+    outcome: Review,
+    effort: str,
+    elapsed_s: float,
+    text: str,
+) -> ExitCode:
+    """Save the review of SUBJECT, whose printed report is TEXT, as a JSON
+    file. A failure is logged, not raised: --post still has to run."""
+    record = review_file.build(subject, prepared, outcome, effort, elapsed_s, text)
+    for problem in record.report.problems:
+        log.warn(f"report not in the expected format: {problem}")
+    try:
+        path = review_file.save(record)
+    except OSError as exc:
+        log.error(f"review not saved: {exc}")
+        return ExitCode.ERROR
+    log.info(f"saved review: {path}")
+    return ExitCode.OK
 
 
 def _log_unread(outcome: Review, suffix: str = "", prefix: str = "") -> None:
@@ -337,18 +363,25 @@ def _review_one(
     args: argparse.Namespace,
     started: float,
 ) -> ExitCode:
-    """Review KEY, review NUMBER of the run; print its report, and post it
-    with --post. A run of several reviews titles each report."""
+    """Review KEY, review NUMBER of the run; print its report, save it,
+    and post it with --post. A run of several reviews titles each report."""
     many = len(materials.gathered.reviews) > 1
     destination = Destination.GITHUB if args.post else Destination.STDOUT
     prepared = prepare.for_review(materials, key, ws, number)
     outcome = _run_agent(prepared, ws, args, destination)
     pull = prepared.context.reviewed_pull
-    parts = _report_parts(prepared, outcome, pull.head_sha, args.effort, started)
+    elapsed_s = time.monotonic() - started
+    parts = _report_parts(prepared, outcome, pull.head_sha, args.effort, elapsed_s)
+    text = report.compose(*parts)
     title = REPORT_TITLE.format(url=pull.url) if many else ""
     separator = REPORTS_SEPARATOR if many and number else ""
-    # Print first: if posting fails, the report is not lost.
-    print(f"{separator}{title}{report.compose(*parts)}", end="", flush=True)
+    subject = review_file.pull_subject(pull.pr)
+    # Print, save, post: whichever fails, the report is not lost. Printing
+    # fails when stdout is a closed pipe or a full disk.
+    try:
+        print(f"{separator}{title}{text}", end="", flush=True)
+    finally:
+        code = _save(subject, prepared, outcome, args.effort, elapsed_s, text)
     if outcome.unread:
         # Never post a review that did not read the whole diff.
         suffix = "; not posted" if args.post else ""
@@ -358,7 +391,7 @@ def _review_one(
         # PR readers cannot resume a session on this machine.
         posted = github.post_review(pull.pr, report.compose(*parts, resume=False))
         log.info(f"posted review: {posted}")
-    return ExitCode.OK
+    return code
 
 
 def _review_all(
@@ -435,12 +468,18 @@ def review_local(args: argparse.Namespace) -> ExitCode:
     with workspace() as ws:
         prepared = prepare.prepare_local(change, ws, on_progress=log.info)
         outcome = _run_agent(prepared, ws, args, Destination.STDOUT)
-    parts = _report_parts(prepared, outcome, change.head_sha, args.effort, started)
-    print(report.compose(*parts), end="", flush=True)
+    elapsed_s = time.monotonic() - started
+    parts = _report_parts(prepared, outcome, change.head_sha, args.effort, elapsed_s)
+    text = report.compose(*parts)
+    subject = review_file.local_subject(change)
+    try:
+        print(text, end="", flush=True)
+    finally:
+        code = _save(subject, prepared, outcome, args.effort, elapsed_s, text)
     if outcome.unread:
         _log_unread(outcome)
         return ExitCode.ERROR
-    return ExitCode.OK
+    return code
 
 
 COMMANDS = {Command.REVIEW: review, Command.REVIEW_LOCAL: review_local}
